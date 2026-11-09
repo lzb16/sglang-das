@@ -1,6 +1,7 @@
 import threading
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
 from unittest.mock import Mock, call, patch
 
@@ -168,6 +169,10 @@ class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
 
     def _read_plan_linker(self, *, prefetch):
         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.load_layer_group = 1
+        linker.load_threads = 1
+        linker.load_io_executor = ThreadPoolExecutor(1)
+        self.addCleanup(linker.load_io_executor.shutdown)
         linker.read_plan_enabled = True
         linker.host_prefetch_enabled = prefetch
         linker.read_plan_reuse_ranges = False

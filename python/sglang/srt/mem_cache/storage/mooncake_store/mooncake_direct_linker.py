@@ -6,7 +6,8 @@ import os
 import re
 import threading
 import time
-from concurrent.futures import Future
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from queue import Empty, Queue
 
 import numpy as np
@@ -50,6 +51,9 @@ from sglang.srt.utils import freeze_gc, get_device_module
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
+
+DEFAULT_LOAD_LAYER_GROUP = 8
+DEFAULT_LOAD_THREADS = 4
 
 DFS_BATCH_GET_TIMEOUT = -1607
 DFS_BATCH_GET_ADMISSION_TIMEOUT = -1608
@@ -305,6 +309,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             extra_config,
             windowed_draft=bool(params.mtp_draft_device_pools)
             and envs.SGLANG_DSPARK_SWA_KV_POOL.get(),
+        )
+        self.load_layer_group = max(
+            1,
+            int(extra_config.get("linker_load_layer_group", DEFAULT_LOAD_LAYER_GROUP)),
+        )
+        self.load_threads = max(
+            1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
         # Explicit backend JSON wins over the environment. Invalid environment
         # values must reach the same validation collectives on every rank.
@@ -570,6 +581,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
         self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        self.load_io_executor = ThreadPoolExecutor(
+            self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
+        )
         self.load_thread = threading.Thread(
             target=self.load_thread_func,
             daemon=True,
@@ -1505,6 +1519,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 ready_event.synchronize()
             return self._load_grouped_layer_wise(counter_index, request_transfers)
         started = []
+        futures: list[list[Future]] = []
         success = False
         read_plan_enabled = getattr(self, "read_plan_enabled", False)
         read_layout_enabled = getattr(self, "read_layout_enabled", False)
@@ -1568,34 +1583,25 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             if read_layout_enabled:
                 self._load_with_read_layout(counter_index, batches, maybe_fail)
             else:
-                for layer in range(self.num_layers):
+                groups = [
+                    range(start, min(start + self.load_layer_group, self.num_layers))
+                    for start in range(0, self.num_layers, self.load_layer_group)
+                ]
+                for group in groups:
+                    group_futures = []
+                    futures.append(group_futures)
                     for name, (keys, locations) in batches.items():
-                        meta = self.pools[name].get_prepared_layer_range_meta(
-                            locations, layer
-                        )
-                        if meta is None:
-                            continue
-                        ptrs, sizes, offsets = meta
-                        maybe_fail(name, f"layer={layer}")
-                        result = self.storage.store.batch_get_into_multi_buffer_ranges(
-                            keys,
-                            ptrs,
-                            sizes,
-                            offsets,
-                        )
-                        expected = [sum(item) for item in sizes]
-                        if (
-                            result is None
-                            or isinstance(result, int)
-                            or list(result) != expected
-                        ):
-                            self._report_range_read_timeout(result)
-                            raise RuntimeError(
-                                f"Mooncake range get failed for pool={name}, "
-                                f"layer={layer}: transferred={result}, "
-                                f"expected={expected}"
+                        meta = self._group_range_meta(name, locations, group)
+                        if meta is not None:
+                            maybe_fail(name, f"layers={group.start}..{group.stop - 1}")
+                            group_futures.extend(
+                                self._submit_range_gets(name, keys, *meta)
                             )
-                    self.layer_done_counter.complete(counter_index, layer)
+                for group, group_futures in zip(groups, futures):
+                    for future in group_futures:
+                        future.result()
+                    for layer in group:
+                        self.layer_done_counter.complete(counter_index, layer)
             success = True
             logger.info(
                 "Mooncake direct linker load completed: requests=%d layers=%d pools=%s",
@@ -1604,6 +1610,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 {name.value: len(keys) for name, (keys, _) in batches.items()},
             )
         except BaseException as error:
+            # Failure wakes consumers, which may release the destination rows.
+            # Stop every submitted write before publishing it.
+            pending = [future for group_futures in futures for future in group_futures]
+            for future in pending:
+                future.cancel()
+            wait(pending)
             self.layer_done_counter.fail(counter_index, error)
             logger.exception("Mooncake layer-wise load batch failed")
         finally:
@@ -1646,6 +1658,51 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             f"Mooncake get session start failed: keys={len(keys)}, "
             f"failed={len(failed)}, results={result}"
         )
+
+    def _group_range_meta(self, name: PoolName, locations: np.ndarray, group: range):
+        merged = None
+        for layer in group:
+            meta = self.pools[name].get_prepared_layer_range_meta(locations, layer)
+            if meta is None:
+                continue
+            if merged is None:
+                # Pool metadata may share read-only size/offset rows.
+                # Grouping extends each row, so give it independent ownership.
+                merged = tuple([list(row) for row in rows] for rows in meta)
+                continue
+            for merged_rows, rows in zip(merged, meta):
+                for merged_row, row in zip(merged_rows, rows):
+                    merged_row.extend(row)
+        return merged
+
+    def _submit_range_gets(
+        self, name: PoolName, keys: list[str], ptrs, sizes, offsets
+    ) -> Iterator[Future]:
+        if not keys:
+            return
+        step = -(-len(keys) // self.load_threads)
+        # Yield each future so the caller retains it even if a later submit fails.
+        for start in range(0, len(keys), step):
+            yield self.load_io_executor.submit(
+                self._range_get,
+                name,
+                keys[start : start + step],
+                ptrs[start : start + step],
+                sizes[start : start + step],
+                offsets[start : start + step],
+            )
+
+    def _range_get(self, name: PoolName, keys, ptrs, sizes, offsets) -> None:
+        result = self.storage.store.batch_get_into_multi_buffer_ranges(
+            keys, ptrs, sizes, offsets
+        )
+        expected = [sum(item) for item in sizes]
+        if result is None or isinstance(result, int) or list(result) != expected:
+            self._report_range_read_timeout(result)
+            raise RuntimeError(
+                f"Mooncake range get failed for pool={name}: "
+                f"transferred={result}, expected={expected}"
+            )
 
     def _load_with_read_layout(self, counter_index: int, batches, maybe_fail) -> None:
         from mooncake.store import ReadComponent, ReadKeyMapping, ReadLayout
@@ -2197,5 +2254,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_thread.join()
         for thread in self.host_prefetch_threads:
             thread.join()
+        self.load_io_executor.shutdown()
         logger.info("Mooncake direct linker stats: %s", self.stats)
         self.storage.close()
