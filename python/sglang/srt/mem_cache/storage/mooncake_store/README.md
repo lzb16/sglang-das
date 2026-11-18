@@ -495,7 +495,7 @@ variant appropriate for your Linux device and driver.
 
 The same capability negotiation applies to DAS `v0.3.14_dev_l4`; SGLang is
 not pinned to that branch. Missing optional APIs select the compatible older
-path, while unsupported explicit storage/tenant settings still fail clearly.
+path. Explicit ReadLayout, storage, and tenant settings require support.
 
 | Optional feature | Community / HYGON L3 | L4 with the corresponding APIs |
 | --- | --- | --- |
@@ -513,6 +513,11 @@ native ReadLayout when available, so Mooncake expands strided addresses in C++.
 Both its callable method and public `ReadComponent`, `ReadKeyMapping`, and
 `ReadLayout` exports are required. A wheel missing these exports uses session
 range reads even if its capability declaration advertises ReadLayout.
+
+Set `SGLANG_MOONCAKE_READ_LAYOUT=0` to use Range or `=1` to require ReadLayout.
+Explicit ReadLayout requires native support and excludes ReadPlan, page-wise
+loading, and grouped 128/256-token storage objects.
+
 An existing ReadPlan request selects ReadPlan on a supporting L4 package and
 falls back on L3; page-wise loads keep their aggregated read path. No package
 version-string comparison or per-package SGLang patch is required.

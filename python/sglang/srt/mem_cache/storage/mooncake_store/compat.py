@@ -59,10 +59,7 @@ def supports_feature(store, feature: str) -> bool:
             hasattr(native, name)
             for name in ("ReadComponent", "ReadKeyMapping", "ReadLayout")
         ):
-            logger.warning(
-                "Mooncake ReadLayout descriptors are unavailable; "
-                "using the compatible session range-read path."
-            )
+            logger.warning("Mooncake ReadLayout descriptors are unavailable.")
             return False
     return True
 

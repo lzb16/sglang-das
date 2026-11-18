@@ -277,6 +277,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.pools = self.pool_group.entry_map
         self.num_layers = self.pool_group.num_layers
+        self.read_layout_enabled = envs.SGLANG_MOONCAKE_READ_LAYOUT.get()
         self._load_revalidation_groups = ()
         if (
             getattr(kvcache, "layer_shard_enabled", False)
@@ -334,6 +335,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 # These paths still interpret hashes as individual GPU pages.
                 # Agree on unsupported combinations before starting any I/O.
                 and not self.host_prefetch_enabled
+                and not self.read_layout_enabled
                 and os.environ.get("SGLANG_MOONCAKE_READ_PLAN", "0") != "1"
                 and os.environ.get("SGLANG_MOONCAKE_READ_PLAN_REUSE_RANGES", "0") != "1"
                 and all(
@@ -371,7 +373,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 "direct_storage_page_size / SGLANG_HICACHE_DIRECT_STORAGE_PAGE_SIZE "
                 "must agree across CP/TP ranks; 128 or 256 "
                 "requires GPU page_size=64, DSA FULL-only packed pools and PP1, "
-                "with waiting-queue DFS prefetch and ReadPlan disabled."
+                "with waiting-queue DFS prefetch, ReadPlan and ReadLayout disabled."
             )
         if self.grouped_storage and torch.distributed.is_initialized():
             # Revalidation is another scheduler-side branch: a missing object
@@ -455,7 +457,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.read_plan_enabled, self.read_plan_reuse_ranges = resolve_read_plan_options(
             self.storage.store, self.read_plan_enabled, self.read_plan_reuse_ranges
         )
-        self.read_layout_enabled = supports_feature(self.storage.store, "read_layout")
         # Skip the admission-time lease refresh of a prefetched request whose
         # oldest session key was leased less than this many seconds ago. The
         # master never evicts a leased object, so the refresh only buys lease
@@ -500,6 +501,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 "Mooncake ReadPlan enabled; address reuse=%s",
                 self.read_plan_reuse_ranges,
             )
+        self._initialize_read_layout()
         prefetch_enabled = self._resolve_host_prefetch_enabled(
             params, requested=self.host_prefetch_enabled
         )
@@ -727,6 +729,30 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # native client and its pinned arena consistent with the final switch.
         disable_dfs_prefetch(self.storage.store)
         self.host_prefetch_enabled = False
+
+    def _initialize_read_layout(self) -> None:
+        if self.read_layout_enabled is False:
+            return
+        requested = self.read_layout_enabled is True
+        read_plan_enabled = getattr(self, "read_plan_enabled", False) or getattr(
+            self, "read_plan_reuse_ranges", False
+        )
+        if requested and read_plan_enabled:
+            raise ValueError("ReadLayout and ReadPlan cannot be enabled together")
+        if requested and getattr(self, "enable_page_wise_load", False):
+            raise ValueError("ReadLayout is incompatible with page-wise Mooncake loads")
+        self.read_layout_enabled = (
+            not read_plan_enabled
+            and not getattr(self, "grouped_storage", False)
+            and supports_feature(self.storage.store, "read_layout")
+        )
+        if not self.read_layout_enabled:
+            if requested:
+                raise RuntimeError(
+                    "Mooncake package does not support compact layout reads"
+                )
+            return
+        logger.info("Mooncake compact layout reads enabled (Python layer scheduling)")
 
     def register_buffers(self) -> None:
         seen = set()

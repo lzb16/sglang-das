@@ -1,4 +1,5 @@
 import ctypes
+import sys
 import threading
 import time
 from queue import Queue
@@ -186,7 +187,14 @@ def make_linker(device="cpu", *, aligned=False, storage_page_size=128):
 
 
 def construct_linker(
-    monkeypatch, size=None, *, pp_size=1, page=64, cp_group=None, host_prefetch=False
+    monkeypatch,
+    size=None,
+    *,
+    pp_size=1,
+    page=64,
+    cp_group=None,
+    host_prefetch=False,
+    page_wise=False,
 ):
     original = make_linker()
     kvcache = SimpleNamespace(layer_num=4, index_k_with_scale_buffer=[], kv_buffer=[])
@@ -221,7 +229,7 @@ def construct_linker(
         model_path="model",
         hicache_storage_backend_extra_config=None,
         mooncake_page_wise_load_threshold=128,
-        mooncake_enable_page_wise_load=False,
+        mooncake_enable_page_wise_load=page_wise,
         mooncake_enable_waiting_queue_dfs_prefetch=host_prefetch,
         schedule_policy="fcfs",
         disaggregation_mode="prefill",
@@ -230,6 +238,58 @@ def construct_linker(
     return MooncakeDirectLinker(
         args, params, components={ComponentType.FULL}, storage=original.storage
     )
+
+
+@pytest.mark.parametrize(
+    "flag, supported, read_plan, page_wise, size, expected",
+    [
+        (None, True, False, False, None, True),
+        (None, False, False, False, None, False),
+        ("0", True, False, False, None, False),
+        ("1", True, False, False, None, True),
+        ("1", False, False, False, None, RuntimeError),
+        (None, True, True, False, None, False),
+        ("1", True, True, False, None, ValueError),
+        (None, True, False, True, None, True),
+        ("1", True, False, True, None, ValueError),
+        (None, True, False, False, 128, False),
+        ("1", True, False, False, 128, ValueError),
+    ],
+)
+def test_read_layout_selection(
+    monkeypatch, flag, supported, read_plan, page_wise, size, expected
+):
+    if flag is None:
+        monkeypatch.delenv("SGLANG_MOONCAKE_READ_LAYOUT", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_MOONCAKE_READ_LAYOUT", flag)
+    monkeypatch.setenv("SGLANG_MOONCAKE_READ_PLAN", str(int(read_plan)))
+    monkeypatch.setenv("SGLANG_MOONCAKE_READ_PLAN_REUSE_RANGES", "0")
+    monkeypatch.setattr(
+        MemoryStore, "batch_get_into_layouts", lambda self, layouts: [], raising=False
+    )
+    monkeypatch.setattr(
+        MemoryStore,
+        "get_capabilities",
+        lambda self: {"features": {"read_layout": supported}},
+        raising=False,
+    )
+    monkeypatch.setattr(
+        MemoryStore, "create_read_plan", lambda self: None, raising=False
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "mooncake.store",
+        SimpleNamespace(ReadComponent=object, ReadKeyMapping=object, ReadLayout=object),
+    )
+
+    if isinstance(expected, type):
+        with pytest.raises(expected, match="ReadLayout|compact layout reads"):
+            construct_linker(monkeypatch, size, page_wise=page_wise)
+        return
+
+    linker = construct_linker(monkeypatch, size, page_wise=page_wise)
+    assert linker.read_layout_enabled is expected
 
 
 def test_opt_in_namespace_and_legacy_default(monkeypatch):
@@ -258,7 +318,7 @@ def test_unsupported_pp_rejected(monkeypatch):
 )
 def test_grouped_read_plan_rejected_before_io(monkeypatch, flag):
     monkeypatch.setenv(flag, "1")
-    with pytest.raises(ValueError, match="ReadPlan disabled"):
+    with pytest.raises(ValueError, match="ReadPlan and ReadLayout disabled"):
         construct_linker(monkeypatch, 128)
 
 
