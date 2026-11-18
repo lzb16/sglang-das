@@ -4,6 +4,7 @@ This describes the local package. A standalone client daemon must come from
 the same Mooncake package as its Python client; it is not probed by this module.
 """
 
+import importlib
 import inspect
 import logging
 import re
@@ -19,7 +20,6 @@ _FEATURE_METHODS = {
         "dfs_prefetch_arena_available",
         "disable_dfs_prefetch",
     ),
-    "read_plan": ("create_read_plan",),
     "read_layout": ("batch_get_into_layouts",),
     "service_metrics": ("set_service_endpoint",),
 }
@@ -44,9 +44,23 @@ def supports_feature(store, feature: str) -> bool:
     declared = _declared_capabilities(store).get("features", {})
     if isinstance(declared, dict) and declared.get(feature) is False:
         return False
-    return all(
+    if not all(
         callable(getattr(store, name, None)) for name in _FEATURE_METHODS[feature]
-    )
+    ):
+        return False
+    if feature == "read_layout":
+        # Some wheels expose the native method but omit its public descriptors.
+        try:
+            native = importlib.import_module("mooncake.store")
+        except ImportError:
+            return False
+        if not all(
+            hasattr(native, name)
+            for name in ("ReadComponent", "ReadKeyMapping", "ReadLayout")
+        ):
+            logger.warning("Mooncake ReadLayout descriptors are unavailable.")
+            return False
+    return True
 
 
 def _has_prefetch_api(store) -> bool:
@@ -196,13 +210,3 @@ def setup_store(store, args, kwargs):
     if not result and disable_after_setup:
         disable_dfs_prefetch(store)
     return result
-
-
-def resolve_read_plan_options(store, enabled: bool, reuse: bool) -> tuple[bool, bool]:
-    if enabled and not supports_feature(store, "read_plan"):
-        logger.warning(
-            "Mooncake package lacks ReadPlan support; using compatible session reads "
-            "and disabling ReadPlan address reuse."
-        )
-        return False, False
-    return enabled, reuse

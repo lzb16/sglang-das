@@ -86,7 +86,6 @@ class L4Store(L3Store):
     batch_get_session_start_with_sources = lambda *args: None
     batch_get_session_prefetch = batch_get_session_refresh = lambda *args: None
     dfs_prefetch_arena_available = lambda *args: True
-    create_read_plan = lambda *args: None
 
 
 _ARGS = ("127.0.0.1:0", "P2PHANDSHAKE", 1024, 0, "tcp", "", "127.0.0.1:50051", None)
@@ -233,6 +232,14 @@ class TestPackageCompatibility(unittest.TestCase):
                 self.assertTrue(store.options["enable_client_http_server"])
                 self.assertEqual(store.options["client_http_port"], 15000)
 
+    @patch.dict(
+        "sys.modules",
+        {
+            "mooncake.store": SimpleNamespace(
+                ReadComponent=object, ReadKeyMapping=object, ReadLayout=object
+            )
+        },
+    )
     def test_feature_matrix_without_version_strings(self):
         for cls, layout, l4 in (
             (CommunityStore, False, False),
@@ -242,22 +249,34 @@ class TestPackageCompatibility(unittest.TestCase):
             with self.subTest(package=cls.__name__):
                 store = cls()
                 self.assertEqual(compat.supports_feature(store, "read_layout"), layout)
-                for feature in ("dfs_health", "dfs_prefetch", "read_plan"):
+                for feature in ("dfs_health", "dfs_prefetch"):
                     self.assertEqual(compat.supports_feature(store, feature), l4)
-                self.assertEqual(
-                    compat.resolve_read_plan_options(store, True, True), (l4, l4)
-                )
+
+    def test_read_layout_requires_public_descriptor_exports(self):
+        exports = {
+            name: object for name in ("ReadComponent", "ReadKeyMapping", "ReadLayout")
+        }
+        store = L4Store()
+        store.get_capabilities = lambda: {"features": {"read_layout": True}}
+        for missing in exports:
+            with self.subTest(missing=missing), patch.dict(
+                "sys.modules",
+                {
+                    "mooncake.store": SimpleNamespace(
+                        **{k: v for k, v in exports.items() if k != missing}
+                    )
+                },
+            ):
+                self.assertFalse(compat.supports_feature(store, "read_layout"))
+        with patch.dict("sys.modules", {"mooncake.store": SimpleNamespace(**exports)}):
+            self.assertTrue(compat.supports_feature(store, "read_layout"))
 
     def test_standalone_declaration_overrides_callable_but_unsupported_api(self):
         store = L4Store()
         declaration = store.get_capabilities()
         declaration["features"]["dfs_prefetch"] = False
-        declaration["features"]["read_plan"] = False
         store.get_capabilities = lambda: declaration
         self.assertFalse(compat.supports_feature(store, "dfs_prefetch"))
-        self.assertEqual(
-            compat.resolve_read_plan_options(store, True, True), (False, False)
-        )
 
     def test_legacy_disable_is_noop_and_l4_releases_arena(self):
         compat.disable_dfs_prefetch(CommunityStore())

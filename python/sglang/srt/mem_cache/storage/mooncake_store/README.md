@@ -521,9 +521,8 @@ variant appropriate for your Linux device and driver.
 | Optional feature | Community / HYGON L3 | L4 with the corresponding APIs |
 | --- | --- | --- |
 | Basic Store and session range reads | Existing API path | Existing API path |
-| Native strided ReadLayout | Selected automatically when present for layer-wise loads | Selected automatically when ReadPlan is not selected |
+| Native strided ReadLayout | Selected automatically when available | Selected automatically when available |
 | Waiting-queue DFS prefetch | Disabled with a startup warning when requested | Negotiated across ranks; requires an available arena |
-| `SGLANG_MOONCAKE_READ_PLAN=1` | Uses native ReadLayout when available, otherwise session ranges; address reuse disabled | Native ReadPlan |
 | DFS health and access policy | Original package behavior; no SGLang health-based failover | Native probes and coordinated policy |
 | Client HTTP metrics | Automatic port zero disables the optional endpoint with a warning; upgrade for automatic ports | Automatic ports enabled when declared by the package |
 
@@ -531,13 +530,20 @@ The same SGLang code and configuration can use either package. Optional API
 selection first respects local capability declarations, then checks callable
 methods for older packages without a query. Layer-wise loads automatically use
 native ReadLayout when available, so Mooncake expands strided addresses in C++.
-An existing ReadPlan request selects ReadPlan on a supporting L4 package and
-falls back on L3; page-wise loads keep their aggregated read path. No package
-version-string comparison or per-package SGLang patch is required.
+All direct-linker reads use sessions and the layer completion counter. Native
+ReadPlan and its address reuse are no longer used; the former
+`SGLANG_MOONCAKE_READ_PLAN` and `SGLANG_MOONCAKE_READ_PLAN_REUSE_RANGES`
+environment variables have no effect. No package version-string comparison or
+per-package SGLang patch is required.
+
+With `--mooncake-enable-page-wise-load`, sessions that include non-MEMORY or
+unknown sources use aggregated page-wise reads. All-MEMORY sessions remain
+layer-wise. The old `--mooncake-page-wise-load-threshold` argument is retained
+for CLI compatibility and no longer selects the read mode.
 
 An older SGLang caller can keep its existing setup, batch-put, session, and range
 calls with the L4 wheel. It uses the L4 implementation behind those interfaces;
-caller-driven features such as ReadPlan and waiting-queue prefetch still require
+caller-driven features such as waiting-queue prefetch still require
 SGLang code that calls their APIs. Python API compatibility alone does not carry
 over native hardware fixes: the installed L4 build must also retain the needed
 L3 transport fixes.
@@ -677,9 +683,8 @@ A local timeout cannot reopen a capability disabled by rank consensus. Native
 updates remain asynchronous, so the local state transition does not confirm a
 native disable until the worker's call succeeds.
 
-When DFS becomes unavailable, young prefetched sessions must revalidate and
-borrowed ReadPlan sessions must reselect memory replicas before reading. A DFS
-source remaining after reselection fails the load. Decode offload also applies
+When DFS becomes unavailable, prefetched sessions must revalidate before
+admission. A DFS source remaining after revalidation fails the load. Decode offload also applies
 TP/CP/PP consensus, checks health-capability agreement before policy polling, and
 retains bounded retries and rate-limited warnings for failed policy submissions.
 Recovery does not promise backfill of every write made while DFS was unavailable.

@@ -52,10 +52,29 @@ definitions(SRT / "mem_cache/unified_cache/unified_cache_linker.py", {"UnifiedCa
 definitions(SRT / "mem_cache/hybrid_cache/hybrid_pool_assembler.py", {"StackStrategy", "_MambaStrategy"}, NS)
 definitions(SRT / "mem_cache/hybrid_cache/linker_pool_assembler.py", {"DevicePoolEntry", "DevicePoolGroup", "_mha_device_pool_entry", "_build_mamba_device_pool_group", "_gqa_page_buffers", "_qsa_index_pages", "_mamba_entry_with_ple", "_build_gqa_mamba_device_pool_group", "resolve_hybrid_device_pool_group"}, NS)
 definitions(SRT / "mem_cache/storage/mooncake_store/mooncake_direct_linker.py", {"_DraftLayerTransferCounter"}, NS)
-definitions(SRT / "mem_cache/storage/mooncake_store/mooncake_direct_linker.py", {"MooncakeDirectLinker"}, NS, {"_prepare_read_plan_layouts"})
+
 definitions(SRT / "mem_cache/storage/mooncake_store/mooncake_store.py", {"MooncakeStore"}, NS, {"_get_hybrid_page_component_keys", "_pack_multi_buffer_meta"})
 PoolName, PoolTransfer = NS["PoolName"], NS["PoolTransfer"]
 Phase, LoadPhase = NS["LinkerTransferPhase"], NS["ExternalLinkerLoadPhase"]
+
+
+def transfer_layouts(linker, request_transfers):
+    """Inspect the strided components used by native session ReadLayout reads."""
+    layouts = []
+    for transfers in request_transfers:
+        for transfer in transfers:
+            pool = linker.pools[transfer.name]
+            keys, _ = linker.storage._get_hybrid_page_component_keys(
+                list(transfer.keys), transfer
+            )
+            layouts.append((
+                linker.storage._tag_keys(keys),
+                pool.prepare_locations(transfer.host_indices),
+                pool.packed,
+                [pool.get_layer_range_components(layer) or []
+                 for layer in range(linker.num_layers)],
+            ))
+    return layouts
 
 
 class HybridLinearKVPool:
@@ -299,7 +318,7 @@ class TestMambaDirectLinker(unittest.TestCase):
         store.registered_pools = group.entry_map
         store.mla_suffix = store.mha_suffix = group.storage_layout_tag
         store._tag_keys = list
-        linker = NS["MooncakeDirectLinker"]()
+        linker = SimpleNamespace()
         linker.storage = store
         linker.pools = group.entry_map
         linker.num_layers = group.num_layers
@@ -321,7 +340,7 @@ class TestMambaDirectLinker(unittest.TestCase):
                 self.assertEqual(multiplier, 1)
                 ptrs, sizes = entry.get_page_buffer_meta(write_indices)
                 blob = b"".join(ctypes.string_at(ptr, size) for ptr, size in zip(ptrs, sizes))
-                [(keys, [row], packed, layers)] = linker._prepare_read_plan_layouts([[read]])
+                [(keys, [row], packed, layers)] = transfer_layouts(linker, [[read]])
                 self.assertEqual(keys, component_keys)
                 self.assertTrue(packed)
                 for layer in layers:
@@ -394,7 +413,7 @@ class TestMambaDirectLinker(unittest.TestCase):
                 store.registered_pools = group.entry_map
                 store.mla_suffix = store.mha_suffix = group.storage_layout_tag
                 store._tag_keys = list
-                linker = NS["MooncakeDirectLinker"]()
+                linker = SimpleNamespace()
                 linker.storage = store
                 linker.pools = group.entry_map
                 linker.num_layers = group.num_layers
@@ -430,7 +449,7 @@ class TestMambaDirectLinker(unittest.TestCase):
                     )
 
                 for (keys, rows, packed, layers), read in zip(
-                    linker._prepare_read_plan_layouts([destination]), destination
+                    transfer_layouts(linker, [destination]), destination
                 ):
                     self.assertTrue(packed)
                     entry = group.entry_map[read.name]
