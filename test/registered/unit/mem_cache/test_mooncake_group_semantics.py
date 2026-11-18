@@ -6,6 +6,7 @@ import torch
 
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
+    PoolHitPolicy,
     PoolName,
     PoolTransfer,
 )
@@ -79,6 +80,7 @@ def _fake_store_class():
 
         def __init__(self):
             self.batch_put_calls = []
+            self.batch_exist_calls = []
             self.existing_keys = set()
             self.objects = {}
             type(self).instances.append(self)
@@ -100,6 +102,7 @@ def _fake_store_class():
             return self.objects.get(key)
 
         def batch_is_exist(self, keys):
+            self.batch_exist_calls.append(list(keys))
             return [1 if key in self.existing_keys else 0 for key in keys]
 
         def batch_put_from(self, keys, ptrs, sizes, *args):
@@ -172,7 +175,7 @@ class FakeIndexerPool:
         return [self.buffer]
 
     def get_page_buffer_meta(self, indices):
-        return [3000 + i for i in range(len(indices))], [8] * len(indices)
+        return [3000 + i for i in indices.tolist()], [8] * len(indices)
 
 
 class FakeMultiBufferPool:
@@ -190,7 +193,7 @@ class FakeMultiBufferPool:
     def get_page_buffer_meta(self, indices):
         ptrs = []
         sizes = []
-        for i in range(len(indices)):
+        for i in indices.tolist():
             ptrs.extend([4000 + i * 10, 4001 + i * 10])
             sizes.extend([8, 16])
         return ptrs, sizes
@@ -454,29 +457,25 @@ class TestMooncakeGroupSemantics(CustomTestCase):
 
     def test_v2_aggregates_all_pool_writes_into_one_put(self):
         store, fake_store = _make_store(extra_backend_tag="tag", is_mla_model=True)
-        store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
-        store.register_mem_host_pool_v2(
-            FakeMultiBufferPool(), PoolName.DEEPSEEK_V4_C4
-        )
+        indexer = FakeIndexerPool()
+        store.register_mem_host_pool_v2(indexer, PoolName.INDEXER)
+        store.register_mem_host_pool_v2(FakeMultiBufferPool(), PoolName.DEEPSEEK_V4_C4)
         fake_store.existing_keys.add("tag_page0__indexer")
+        transfers = [
+            PoolTransfer(name=name, keys=["page0", "page1"], host_indices=torch.arange(2))
+            for name in (PoolName.INDEXER, PoolName.DEEPSEEK_V4_C4)
+        ]
 
-        result = store.batch_set_v2(
-            [
-                PoolTransfer(
-                    name=PoolName.INDEXER,
-                    keys=["page0", "page1"],
-                    host_indices=torch.tensor([0, 1]),
-                ),
-                PoolTransfer(
-                    name=PoolName.DEEPSEEK_V4_C4,
-                    keys=["page0", "page1"],
-                    host_indices=torch.tensor([0, 1]),
-                ),
-            ]
-        )
+        with patch.object(
+            indexer, "get_page_buffer_meta", wraps=indexer.get_page_buffer_meta
+        ) as get_meta:
+            result = store.batch_set_v2(transfers)
+            self.assertEqual(get_meta.call_args.args[0].tolist(), [1])
+            self.assertEqual(store.batch_set_v2(transfers), result)
+            get_meta.assert_called_once()
 
-        self.assertEqual(result[PoolName.INDEXER], [True, True])
-        self.assertEqual(result[PoolName.DEEPSEEK_V4_C4], [True, True])
+        self.assertEqual(result, {transfer.name: [True, True] for transfer in transfers})
+        self.assertEqual(len(fake_store.batch_exist_calls), 2)
         self.assertEqual(len(fake_store.batch_put_calls), 1)
         call = fake_store.batch_put_calls[0]
         self.assertEqual(call["method"], "batch_put_from_multi_buffers")
@@ -498,6 +497,151 @@ class TestMooncakeGroupSemantics(CustomTestCase):
                 "sglang-hicache:tag_page1",
             ],
         )
+
+    def test_v2_partly_stored_multi_object_page_puts_only_missing_objects(self):
+        class RecordingDraftPool(FakeHostKVCache):
+            def get_page_buffer_meta(self, indices):
+                ptrs = [
+                    5000 + (index // self.page_size) * 10 + part
+                    for index in indices.tolist()[:: self.page_size]
+                    for part in (0, 1)
+                ]
+                return ptrs, [8] * len(ptrs)
+
+        store, fake_store = _make_store(extra_backend_tag="tag")
+        draft_pool = RecordingDraftPool(objects_per_page=2)
+        draft_pool.page_size = 2
+        store.register_mem_host_pool_v2(draft_pool, PoolName.DRAFT)
+        fake_store.existing_keys.update(
+            {"tag_page0_0_draft_k", "tag_page1_0_draft_k", "tag_page1_0_draft_v"}
+        )
+
+        results = store.batch_set_v2(
+            [
+                PoolTransfer(
+                    name=PoolName.DRAFT,
+                    keys=["page0", "page1", "page2"],
+                    host_indices=torch.arange(10, 16),
+                )
+            ]
+        )
+
+        self.assertEqual(results[PoolName.DRAFT], [True, True, True])
+        self.assertEqual(len(fake_store.batch_put_calls), 1)
+        call = fake_store.batch_put_calls[0]
+        self.assertEqual(
+            call["keys"],
+            ["tag_page0_0_draft_v", "tag_page2_0_draft_k", "tag_page2_0_draft_v"],
+        )
+        self.assertEqual(call["ptrs"], [5051, 5070, 5071])
+        self.assertEqual(
+            call["args"][0].group_ids,
+            [
+                "sglang-hicache:tag_page0",
+                "sglang-hicache:tag_page2",
+                "sglang-hicache:tag_page2",
+            ],
+        )
+
+    def test_v2_batches_reads_and_splits_results_by_pool(self):
+        store, fake_store = _make_store(extra_backend_tag="tag", is_mla_model=True)
+        store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
+        store.register_mem_host_pool_v2(FakeMultiBufferPool(), PoolName.DEEPSEEK_V4_C4)
+        keys = ["page0", "page1"]
+        host_indices = torch.tensor([5, 6])
+        pool_names = (PoolName.INDEXER, PoolName.DEEPSEEK_V4_C4)
+        transfers = [
+            PoolTransfer(name=name, keys=keys, host_indices=host_indices)
+            for name in pool_names
+        ]
+
+        with patch.object(
+            fake_store,
+            "batch_get_into_multi_buffers",
+            create=True,
+            return_value=[8, -1, -1, 24],
+        ) as get:
+            self.assertEqual(
+                store.batch_get_v2(transfers),
+                {
+                    PoolName.INDEXER: [True, False],
+                    PoolName.DEEPSEEK_V4_C4: [False, True],
+                },
+            )
+
+        get.assert_called_once_with(
+            [f"tag_{page}__{name}" for name in pool_names for page in keys],
+            [[3005], [3006], [4050, 4051], [4060, 4061]],
+            [[8], [8], [8, 16], [8, 16]],
+        )
+
+    def test_v2_rejects_incomplete_read_buffer_metadata_before_get(self):
+        store, fake_store = _make_store(is_mla_model=True)
+        pool = FakeIndexerPool()
+        store.register_mem_host_pool_v2(pool, PoolName.INDEXER)
+        transfer = PoolTransfer(
+            name=PoolName.INDEXER, keys=["page0", "page1"], host_indices=torch.arange(2)
+        )
+        with (
+            patch.object(pool, "get_page_buffer_meta", return_value=([3000, 3001], [8])),
+            patch.object(fake_store, "batch_get_into", create=True) as get,
+            self.assertRaisesRegex(ValueError, "keys=2, ptrs=2, sizes=1"),
+        ):
+            store.batch_get_v2([transfer])
+        get.assert_not_called()
+
+    def test_v2_batches_pp_existence_checks_with_trailing_window(self):
+        store, fake_store = _make_store(is_mla_model=True)
+        store.mem_pool_host = types.SimpleNamespace(kv_buffer=None)
+        store.pp_size = 2
+        store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
+        store.register_mem_host_pool_v2(FakeMultiBufferPool(), PoolName.DEEPSEEK_V4_C4)
+        keys = [f"page{i}_pp0_key" for i in range(5)]
+        pool_keys = [
+            f"page{i}_pp{pp}_key__{name}"
+            for name in (PoolName.INDEXER, PoolName.DEEPSEEK_V4_C4)
+            for i in range(5)
+            for pp in range(2)
+        ]
+        fake_store.existing_keys.update(pool_keys)
+        fake_store.existing_keys.difference_update(
+            {"page4_pp1_key__indexer", "page1_pp1_key__deepseek_v4_c4"}
+        )
+
+        result = store.batch_exists_v2(
+            keys,
+            [
+                PoolTransfer(name=PoolName.INDEXER),
+                PoolTransfer(
+                    name=PoolName.DEEPSEEK_V4_C4,
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                    keys=keys[-2:],
+                ),
+            ],
+            query_all_pp=True,
+        )
+
+        self.assertEqual(fake_store.batch_exist_calls, [pool_keys])
+        self.assertEqual(result.kv_hit_pages, 4)
+        self.assertEqual(result.restorable_prefix_pages, [1, 4])
+        self.assertEqual(
+            result.extra_pool_hit_pages,
+            {PoolName.KV: 5, PoolName.INDEXER: 4, PoolName.DEEPSEEK_V4_C4: 5},
+        )
+
+    def test_v2_long_cold_prefix_stops_after_first_page(self):
+        store, fake_store = _make_store(is_mla_model=True)
+        store.mem_pool_host = types.SimpleNamespace(kv_buffer=None)
+        store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
+
+        result = store.batch_exists_v2(
+            [f"page{i}" for i in range(4097)],
+            [PoolTransfer(name=PoolName.INDEXER)],
+        )
+
+        self.assertEqual(fake_store.batch_exist_calls, [["page0__indexer"]])
+        self.assertEqual(result.kv_hit_pages, 0)
+        self.assertEqual(result.restorable_prefix_pages, [])
 
     def test_model_names_isolate_the_same_logical_key(self):
         store_a, fake_store_a = _make_store(
