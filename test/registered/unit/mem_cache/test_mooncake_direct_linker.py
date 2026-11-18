@@ -286,6 +286,39 @@ def test_lookup_requires_each_pp_shard_for_a_page():
     assert valid == [1]
 
 
+@pytest.mark.parametrize(
+    "dense,local,peer,device_hit_pages,expected",
+    [
+        (True, [1, 2, 3, 4], [1, 2, 3], 0, 3),
+        (True, [1, 2, 3, 4], [], 0, 0),
+        (True, [1, 2, 3, 4], [1, 2], 2, 0),
+        (False, [2, 4], [2, 3], 0, 2),
+    ],
+)
+def test_sync_restorable_prefix(dense, local, peer, device_hit_pages, expected):
+    def reduce(value, op):
+        assert op == torch.distributed.ReduceOp.MIN
+        if dense:
+            assert value.shape == torch.Size([])
+            other = torch.tensor(peer[-1] if peer else 0, dtype=value.dtype)
+        else:
+            assert value.shape == torch.Size([5])
+            other = torch.zeros_like(value)
+            other[peer] = 1
+        value.copy_(torch.minimum(value, other))
+
+    wrapper = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
+    wrapper.cache_linker = SimpleNamespace(lookup_has_dense_prefix=dense)
+    wrapper.cache = SimpleNamespace(_all_reduce_attn_groups=reduce)
+
+    assert (
+        wrapper._sync_restorable_prefix(
+            local, num_pages=4, device_hit_pages=device_hit_pages
+        )
+        == expected
+    )
+
+
 def test_revalidate_load_rejects_evicted_remote_object():
     missing_updates = []
     transfers = [PoolTransfer(name=PoolName.KV, keys=["a", "b"])]

@@ -36,6 +36,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.compat import (
     resolve_read_plan_options,
     supports_feature,
 )
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.linker_fault_injection import (
     arm_load_failure_injection,
 )
@@ -376,6 +377,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 "requires GPU page_size=64, DSA FULL-only packed pools and PP1, "
                 "with waiting-queue DFS prefetch, ReadPlan and ReadLayout disabled."
             )
+        # FULL feeds both KV and indexer with ALL_PAGES. Use the model-wide
+        # component set so every CP/TP rank chooses the same collective shape.
+        self.lookup_has_dense_prefix = (
+            not self.grouped_storage and set(components) == {ComponentType.FULL}
+        )
         if self.grouped_storage and torch.distributed.is_initialized():
             # Revalidation is another scheduler-side branch: a missing object
             # on one rank must make every rank recompute the same prefix.
