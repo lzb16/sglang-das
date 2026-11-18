@@ -424,16 +424,13 @@ def test_load_and_offload_share_gc_freeze(monkeypatch):
     assert linker.stats["load"] == 2
 
 
-def test_load_waits_for_scheduler_stream(monkeypatch):
+def test_load_receives_recorded_scheduler_event(monkeypatch):
     event_calls = []
     loaded = threading.Event()
 
     class _Event:
         def record(self):
-            event_calls.append("record")
-
-        def synchronize(self):
-            event_calls.append("synchronize")
+            event_calls.append(self)
 
     monkeypatch.setattr(mooncake_direct_linker.device_module, "Event", _Event)
 
@@ -446,8 +443,8 @@ def test_load_waits_for_scheduler_stream(monkeypatch):
     linker.host_prefetch_enabled = False
     linker.stats = {"load": 0}
 
-    def load_layer_wise(counter_index, transfers):
-        assert event_calls == ["record", "synchronize"]
+    def load_layer_wise(counter_index, transfers, *, request_ids, ready_event):
+        assert event_calls == [ready_event]
         assert counter_index == 7
         assert len(transfers) == 1
         loaded.set()

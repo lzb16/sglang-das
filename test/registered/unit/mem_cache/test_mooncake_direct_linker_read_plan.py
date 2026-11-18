@@ -4,6 +4,7 @@ import unittest
 from queue import Queue
 from unittest.mock import Mock, call, patch
 
+import numpy as np
 import torch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
@@ -413,82 +414,38 @@ class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
         linker.layer_done_counter = Mock()
         return linker
 
-    def test_partial_session_start_failures_release_every_started_batch(self):
-        scenarios = (
-            ("first_batch_partial", False),
-            ("earlier_then_partial", True),
+    def test_partial_session_start_releases_keys_across_pools(self):
+        store = Mock()
+        sessions = set()
+        keys = ["present", "missing"]
+
+        def start(batch):
+            sessions.update(key for key in batch if key != "missing")
+            return [0 if key == "present" else -702 for key in batch]
+
+        store.batch_get_session_start.side_effect = start
+        store.batch_get_session_end.side_effect = sessions.difference_update
+        linker = self._legacy_load_linker(store)
+        transfers = [
+            [
+                PoolTransfer(name=PoolName.KV, keys=["present"], host_indices=[0]),
+                PoolTransfer(name=PoolName.SWA, keys=["missing"], host_indices=[1]),
+            ]
+        ]
+
+        with self.assertLogs(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+            level="ERROR",
+        ):
+            self.assertFalse(linker.load_layer_wise(0, transfers))
+
+        self.assertFalse(sessions)
+        self.assertEqual(store.batch_get_session_start.call_args_list, [call(keys)] * 2)
+        store.batch_get_session_end.assert_called_once_with(keys)
+        linker.storage.failed_get_cache.update_batch.assert_called_once_with(
+            [], ["missing"]
         )
-        for scenario, include_earlier in scenarios:
-            with self.subTest(scenario=scenario):
-                store = Mock()
-                sessions = set()
-
-                def start(keys):
-                    if keys == ["earlier"]:
-                        sessions.add("earlier")
-                        return [0]
-                    sessions.add("present")
-                    return [0, -702]
-
-                def end(keys):
-                    sessions.difference_update(keys)
-
-                store.batch_get_session_start.side_effect = start
-                store.batch_get_session_end.side_effect = end
-                linker = self._legacy_load_linker(store)
-                transfers = []
-                if include_earlier:
-                    transfers.append(
-                        [
-                            PoolTransfer(
-                                name=PoolName.KV,
-                                keys=["earlier"],
-                                host_indices=[0],
-                            )
-                        ]
-                    )
-                transfers.append(
-                    [
-                        PoolTransfer(
-                            name=(PoolName.SWA if include_earlier else PoolName.KV),
-                            keys=["present", "missing"],
-                            host_indices=[0, 1],
-                        )
-                    ]
-                )
-
-                with self.assertLogs(
-                    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
-                    level="ERROR",
-                ):
-                    self.assertFalse(linker.load_layer_wise(0, transfers))
-
-                self.assertEqual(sessions, set())
-                expected_start_batches = (
-                    [["earlier"], ["present", "missing"], ["present", "missing"]]
-                    if include_earlier
-                    else [["present", "missing"], ["present", "missing"]]
-                )
-                self.assertEqual(
-                    store.batch_get_session_start.call_args_list,
-                    [call(keys) for keys in expected_start_batches],
-                )
-                self.assertEqual(
-                    [
-                        call.args[0]
-                        for call in store.batch_get_session_end.call_args_list
-                    ],
-                    (
-                        [["earlier"], ["present", "missing"]]
-                        if include_earlier
-                        else [["present", "missing"]]
-                    ),
-                )
-                linker.storage.failed_get_cache.update_batch.assert_called_once_with(
-                    [], ["missing"]
-                )
-                linker.layer_done_counter.fail.assert_called_once()
-                linker.layer_done_counter.complete.assert_not_called()
+        linker.layer_done_counter.complete.assert_not_called()
 
     def test_partial_session_start_retry_exception_releases_current_batch(self):
         store = Mock()
@@ -530,6 +487,80 @@ class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
         linker.storage.failed_get_cache.update_batch.assert_not_called()
         linker.layer_done_counter.fail.assert_called_once_with(0, retry_error)
         linker.layer_done_counter.complete.assert_not_called()
+
+    def test_combined_session_start_follows_destination_fence(self):
+        store = Mock()
+        linker = self._legacy_load_linker(store)
+        events = Mock()
+        events.attach_mock(store.batch_get_session_start, "start")
+        events.attach_mock(store.batch_get_session_end, "end")
+        ready = types.SimpleNamespace(synchronize=events.fence)
+        store.batch_get_session_start.return_value = [0, 0]
+        for name, pool in linker.pools.items():
+            prepare_locations = pool.prepare_locations
+
+            def locations(indices, name=name, prepare=prepare_locations):
+                events.locations(name)
+                return prepare(indices)
+
+            def metadata(rows, layer, name=name):
+                self.assertIsInstance(rows, np.ndarray)
+                self.assertEqual(rows.dtype, np.int64)
+                events.metadata(name, rows.tolist(), layer)
+                return [[int(rows[0])]], [[8]], [[0]]
+
+            pool.prepare_locations = locations
+            pool.get_prepared_layer_range_meta = metadata
+        store.batch_get_into_multi_buffer_ranges.return_value = [8]
+
+        transfers = [
+            [
+                PoolTransfer(name=PoolName.KV, keys=["kv"], host_indices=[0]),
+                PoolTransfer(name=PoolName.SWA, keys=["swa"], host_indices=[1]),
+            ]
+        ]
+
+        self.assertTrue(linker.load_layer_wise(0, transfers, ready_event=ready))
+
+        self.assertEqual(
+            events.mock_calls,
+            [
+                call.fence(),
+                call.start(["kv", "swa"]),
+                call.locations(PoolName.KV),
+                call.locations(PoolName.SWA),
+                call.metadata(PoolName.KV, [0], 0),
+                call.metadata(PoolName.SWA, [1], 0),
+                call.end(["kv", "swa"]),
+            ],
+        )
+
+    def test_layer_ranges_preserve_layout_and_row_order(self):
+        buffers = [torch.zeros((6, width), dtype=torch.uint8) for width in (3, 5)]
+        for packed in (True, False):
+            pool = DevicePoolEntry(
+                name=PoolName.KV,
+                indices_from_pool=PoolName.KV,
+                device_pool=None,
+                components=[[buffer] for buffer in buffers],
+                layer_mapping={0: 0},
+                page_size=1,
+                rows_are_pages=True,
+                packed=packed,
+            )
+            for rows in ([4, 0, 4], []):
+                ptrs = [[buffer[row].data_ptr() for buffer in buffers] for row in rows]
+                offsets = [0, 3 if packed else 0]
+                expected = (ptrs, [[3, 5]] * len(rows), [offsets] * len(rows))
+                if not packed:
+                    expected = tuple(
+                        [[value] for row in part for value in row] for part in expected
+                    )
+                for locations in (rows, np.asarray(rows, dtype=np.int64)):
+                    with self.subTest(packed=packed, rows=rows, kind=type(locations)):
+                        self.assertEqual(
+                            pool.get_prepared_layer_range_meta(locations, 0), expected
+                        )
 
     def test_layout_expands_packed_layer_mapping(self):
         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)

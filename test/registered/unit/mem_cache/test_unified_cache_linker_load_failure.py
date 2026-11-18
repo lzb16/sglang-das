@@ -46,7 +46,8 @@ def test_load_thread_publishes_failed_completion():
     linker.load_queue = Queue()
     linker.completed_loads = Queue()
     linker.layer_done_counter = LayerWiseLoadCounter(num_layers=1)
-    linker.load_layer_wise = lambda _index, _transfers: False
+    linker.host_prefetch_enabled = False
+    linker.load_layer_wise = lambda _index, _transfers, **_: False
 
     linker.load_queue.put(
         (0, {"rid-a": [object()]}, SimpleNamespace(synchronize=lambda: None))
