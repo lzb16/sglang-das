@@ -1,5 +1,20 @@
 # Mooncake as L3 KV Cache
 
+For grouped layer-wise reads with ReadLayout or ordinary range reads, use
+`SGLANG_MOONCAKE_READ_PLAN=0`. Pass the following option to the Prefill SGLang
+server, merging the two keys into the existing Mooncake backend JSON if present.
+
+```bash
+--hicache-storage-backend-extra-config '{"linker_load_layer_group":4,"linker_load_threads":4}'
+```
+
+Spark defaults to one layer per group and uses four workers for ReadLayout
+or one worker for ordinary range reads. Explicit backend settings override
+these defaults. The group size controls how many layers are published together,
+and the thread count controls how many key shards can read concurrently. With
+compact ReadLayout enabled, the ranges for all layers in a group share a single
+descriptor per packed pool and shard.
+
 This document describes how to use Mooncake as the L3 KV cache for SGLang.
 
 Related documentation:

@@ -3,6 +3,7 @@
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
@@ -18,18 +19,26 @@ SLICE = 10
 
 
 class FakePool:
-    def __init__(self, skip_layers=()):
+    def __init__(self, skip_layers=(), *, packed=True):
         self.skip_layers = set(skip_layers)
         self.sizes = [SLICE]
+        self.packed = packed
 
     def prepare_locations(self, host_indices):
         return list(host_indices)
+
+    def get_layer_range_components(self, layer):
+        if layer in self.skip_layers:
+            return None
+        items = [(100 + layer, 4, SLICE, SLICE * layer)]
+        if not self.packed:
+            items.append((200 + layer, 4, SLICE + 1, (SLICE + 1) * layer))
+        return items
 
     def get_prepared_layer_range_meta(self, locations, layer):
         if layer in self.skip_layers:
             return None
         ptrs = [[(row, layer)] for row in locations]
-        # DevicePoolEntry shares these read-only rows across locations.
         sizes = [self.sizes] * len(locations)
         offsets = [[layer * SLICE]] * len(locations)
         return ptrs, sizes, offsets
@@ -66,12 +75,16 @@ class FakeStore:
 class FakeStorage:
     def __init__(self, store):
         self.store = store
+        self.timeouts = []
 
     def _get_hybrid_page_component_keys(self, keys, transfer):
         return keys, None
 
     def _tag_keys(self, keys):
         return keys
+
+    def _report_dfs_operation_timeout(self, capability, error):
+        self.timeouts.append((capability, error))
 
 
 class RecordingCounter(LayerWiseLoadCounter):
@@ -99,13 +112,17 @@ def make_linker(store, *, num_layers, layer_group, threads, pools):
     return linker
 
 
+def enable_read_layout(linker):
+    linker.read_layout_enabled = True
+    linker._read_layout_types = (
+        SimpleNamespace,
+        SimpleNamespace(PER_ROW="packed", PER_ROW_COMPONENT="split"),
+        SimpleNamespace,
+    )
+
+
 def transfer(name, keys):
     return PoolTransfer(name=name, keys=keys, host_indices=list(range(len(keys))))
-
-
-def load(linker, request_transfers):
-    index = linker.layer_done_counter.update_producer()
-    return linker.load_layer_wise(index, request_transfers)
 
 
 class TestGroupedLoad(unittest.TestCase):
@@ -120,11 +137,13 @@ class TestGroupedLoad(unittest.TestCase):
         )
         self.addCleanup(linker.load_io_executor.shutdown)
         keys = [f"k{i}" for i in range(3)]
-        success = load(
-            linker,
-            [[transfer(PoolName.KV, keys), transfer(PoolName.INDEXER, keys[:2])]],
+        index = linker.layer_done_counter.update_producer()
+        self.assertTrue(
+            linker.load_layer_wise(
+                index,
+                [[transfer(PoolName.KV, keys), transfer(PoolName.INDEXER, keys[:2])]],
+            )
         )
-        self.assertTrue(success)
         self.assertEqual(linker.pools[PoolName.KV].sizes, [SLICE])
         self.assertEqual(linker.pools[PoolName.INDEXER].sizes, [SLICE])
         expected = [
@@ -140,6 +159,70 @@ class TestGroupedLoad(unittest.TestCase):
         # Groups of two layers carry two ranges per key; keys split over two threads.
         self.assertTrue(all(len(call) <= 2 for call in store.calls))
         self.assertEqual(linker.layer_done_counter.order, [0, 1, 2, 3, 4])
+
+    def test_layout_groups_merge_packed_ranges_and_keep_unpacked_row_keys(self):
+        class LayoutStore(FakeStore):
+            def batch_get_into_layouts(self, layouts):
+                with self.lock:
+                    self.calls.append(layouts)
+                results = []
+                for layout in layouts:
+                    sizes = [component.byte_count for component in layout.components]
+                    if layout.key_mapping == "packed":
+                        sizes = [sum(sizes)]
+                    assert len(layout.keys) == len(layout.rows) * len(sizes)
+                    results.append(sizes * len(layout.rows))
+                return results
+
+        store = LayoutStore()
+        linker = make_linker(
+            store,
+            num_layers=3,
+            layer_group=3,
+            threads=2,
+            pools={
+                PoolName.KV: FakePool({1}),
+                PoolName.SWA: FakePool({2}, packed=False),
+            },
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        enable_read_layout(linker)
+        keys = ["a", "b", "c"]
+        split_keys = [f"{key}_{component}" for key in keys for component in (0, 1)]
+        rows = [9, 2, 7]
+        transfers = [
+            PoolTransfer(name=PoolName.KV, keys=keys, host_indices=rows),
+            PoolTransfer(name=PoolName.SWA, keys=split_keys, host_indices=rows),
+        ]
+        index = linker.layer_done_counter.update_producer()
+        self.assertTrue(linker.load_layer_wise(index, [transfers]))
+        self.assertEqual(linker.layer_done_counter.order, [0, 1, 2])
+        self.assertCountEqual(
+            [
+                [
+                    (
+                        layout.key_mapping,
+                        layout.keys,
+                        layout.rows,
+                        [c.destination_base for c in layout.components],
+                    )
+                    for layout in call
+                ]
+                for call in store.calls
+            ],
+            [
+                [("packed", keys[:2], rows[:2], [100, 102])],
+                [("packed", keys[2:], rows[2:], [100, 102])],
+                [
+                    ("split", split_keys[:4], rows[:2], [100, 200]),
+                    ("split", split_keys[:4], rows[:2], [101, 201]),
+                ],
+                [
+                    ("split", split_keys[4:], rows[2:], [100, 200]),
+                    ("split", split_keys[4:], rows[2:], [101, 201]),
+                ],
+            ],
+        )
 
     def test_layers_complete_in_order_when_later_groups_finish_first(self):
         release_first_group = threading.Event()
@@ -177,6 +260,26 @@ class TestGroupedLoad(unittest.TestCase):
                 release_first_group.set()
             self.assertTrue(loading.result(timeout=5))
         self.assertEqual(linker.layer_done_counter.order, [0, 1, 2, 3])
+
+    def test_grouped_read_layout_reports_dfs_timeout(self):
+        class TimeoutStore(FakeStore):
+            def batch_get_into_layouts(self, layouts):
+                return [[-1607] * len(layout.keys) for layout in layouts]
+
+        linker = make_linker(
+            TimeoutStore(),
+            num_layers=2,
+            layer_group=2,
+            threads=2,
+            pools={PoolName.KV: FakePool()},
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        enable_read_layout(linker)
+        index = linker.layer_done_counter.update_producer()
+        self.assertFalse(
+            linker.load_layer_wise(index, [[transfer(PoolName.KV, ["k0"])]])
+        )
+        self.assertEqual(linker.storage.timeouts, [("read", -1607)])
 
     def test_failure_waits_for_inflight_reads_before_releasing_consumers(self):
         """Failed loads must stop writing before consumers can recycle their rows."""

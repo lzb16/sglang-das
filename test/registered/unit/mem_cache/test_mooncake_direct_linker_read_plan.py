@@ -1,7 +1,7 @@
+import sys
 import threading
 import types
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
 from unittest.mock import Mock, call, patch
 
@@ -71,14 +71,15 @@ class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
                 PER_ROW="row", PER_ROW_COMPONENT="component"
             ),
         )
-        return linker, transfers, native
+        with patch.dict(sys.modules, {"mooncake.store": native}):
+            linker._initialize_read_layout()
+        return linker, transfers
 
     def test_read_layout_uses_native_strides_and_preserves_key_mapping(self):
         for packed in (False, True):
             with self.subTest(packed=packed):
-                linker, transfers, native = self._layout_linker(packed=packed)
-                with patch.dict("sys.modules", {"mooncake.store": native}):
-                    self.assertTrue(linker.load_layer_wise(0, transfers))
+                linker, transfers = self._layout_linker(packed=packed)
+                self.assertTrue(linker.load_layer_wise(0, transfers))
                 store = linker.storage.store
                 self.assertEqual(store.batch_get_into_layouts.call_count, 2)
                 store.batch_get_into_multi_buffer_ranges.assert_not_called()
@@ -87,7 +88,7 @@ class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
                     store.batch_get_into_layouts.call_args_list
                 ):
                     layout = invocation.args[0][0]
-                    self.assertEqual(layout.rows, [3, 1])
+                    self.assertEqual(list(layout.rows), [3, 1])
                     self.assertEqual(
                         layout.key_mapping, "row" if packed else "component"
                     )
@@ -105,12 +106,12 @@ class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
         # leaves an already published layer available.
         for bad_result, failed_layer in (([], 0), ([[4, 3]], 1)):
             with self.subTest(result=bad_result, layer=failed_layer):
-                linker, transfers, native = self._layout_linker()
+                linker, transfers = self._layout_linker()
                 store = linker.storage.store
                 store.batch_get_into_layouts.side_effect = (
                     [[[4, 4]]] * failed_layer + [bad_result]
                 )
-                with patch.dict("sys.modules", {"mooncake.store": native}), self.assertLogs(
+                with self.assertLogs(
                     "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
                     level="ERROR",
                 ):
@@ -127,10 +128,9 @@ class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
                 )
 
     def test_read_layout_skips_unmapped_layers(self):
-        linker, transfers, native = self._layout_linker()
+        linker, transfers = self._layout_linker()
         linker.pools[PoolName.KV].layer_mapping = {1: 1}
-        with patch.dict("sys.modules", {"mooncake.store": native}):
-            self.assertTrue(linker.load_layer_wise(0, transfers))
+        self.assertTrue(linker.load_layer_wise(0, transfers))
         linker.storage.store.batch_get_into_layouts.assert_called_once()
         self.assertEqual(
             linker.layer_done_counter.complete.call_args_list, [call(0, 0), call(0, 1)]
@@ -169,10 +169,6 @@ class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
 
     def _read_plan_linker(self, *, prefetch):
         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
-        linker.load_layer_group = 1
-        linker.load_threads = 1
-        linker.load_io_executor = ThreadPoolExecutor(1)
-        self.addCleanup(linker.load_io_executor.shutdown)
         linker.read_plan_enabled = True
         linker.host_prefetch_enabled = prefetch
         linker.read_plan_reuse_ranges = False
@@ -617,7 +613,10 @@ class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
                 store_module.ReadComponent = types.SimpleNamespace
                 store_module.ReadLayout = types.SimpleNamespace
                 store_module.ReadKeyMapping = types.SimpleNamespace(PER_ROW="packed")
-                with patch.dict("sys.modules", {"mooncake.store": store_module}), self.assertLogs(
+                with patch.dict(sys.modules, {"mooncake.store": store_module}):
+                    linker._initialize_read_layout()
+
+                with self.assertLogs(
                     "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
                     level="ERROR",
                 ):

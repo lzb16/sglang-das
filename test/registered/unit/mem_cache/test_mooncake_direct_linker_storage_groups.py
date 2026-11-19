@@ -194,6 +194,7 @@ def construct_linker(
     page=64,
     cp_group=None,
     host_prefetch=False,
+    range_config=None,
     page_wise=False,
 ):
     original = make_linker()
@@ -212,6 +213,8 @@ def construct_linker(
         enable_metrics=False,
     )
     extra = {} if size is None else {"direct_storage_page_size": size}
+    if range_config is not None:
+        extra.update(range_config)
     monkeypatch.setattr(
         direct_module.HybridCacheController,
         "parse_storage_backend_extra_config",
@@ -241,23 +244,28 @@ def construct_linker(
 
 
 @pytest.mark.parametrize(
-    "flag, supported, read_plan, page_wise, size, expected",
+    "flag, supported, read_plan, page_wise, size, expected, grouping, parallel",
     [
-        (None, True, False, False, None, True),
-        (None, False, False, False, None, False),
-        ("0", True, False, False, None, False),
-        ("1", True, False, False, None, True),
-        ("1", False, False, False, None, RuntimeError),
-        (None, True, True, False, None, False),
-        ("1", True, True, False, None, ValueError),
-        (None, True, False, True, None, True),
-        ("1", True, False, True, None, ValueError),
-        (None, True, False, False, 128, False),
-        ("1", True, False, False, 128, ValueError),
+        (None, True, False, False, None, True, None, True),
+        (None, False, False, False, None, False, None, False),
+        ("0", True, False, False, None, False, None, False),
+        ("1", True, False, False, None, True, None, True),
+        ("1", False, False, False, None, RuntimeError, None, False),
+        (None, True, True, False, None, False, None, False),
+        ("1", True, True, False, None, ValueError, None, False),
+        (None, True, False, True, None, True, None, True),
+        ("1", True, False, True, None, ValueError, None, False),
+        (None, True, False, False, 128, False, None, False),
+        ("1", True, False, False, 128, ValueError, None, False),
+        ("0", True, False, False, None, False, (4, 1), True),
+        ("1", True, False, False, None, True, (1, 1), False),
+        ("1", True, False, False, None, True, (1, 4), True),
+        ("0", True, False, False, 128, False, (4, 4), False),
+        ("0", True, True, False, None, False, (4, 4), False),
     ],
 )
 def test_read_layout_selection(
-    monkeypatch, flag, supported, read_plan, page_wise, size, expected
+    monkeypatch, flag, supported, read_plan, page_wise, size, expected, grouping, parallel
 ):
     if flag is None:
         monkeypatch.delenv("SGLANG_MOONCAKE_READ_LAYOUT", raising=False)
@@ -288,8 +296,20 @@ def test_read_layout_selection(
             construct_linker(monkeypatch, size, page_wise=page_wise)
         return
 
-    linker = construct_linker(monkeypatch, size, page_wise=page_wise)
+    layers, threads = grouping or (1, 4 if expected else 1)
+    config = None
+    if grouping is not None:
+        config = {
+            "linker_load_layer_group": layers,
+            "linker_load_threads": threads,
+        }
+    linker = construct_linker(monkeypatch, size, page_wise=page_wise, range_config=config)
+    executor = linker.load_io_executor
+    if executor is not None:
+        executor.shutdown()
     assert linker.read_layout_enabled is expected
+    assert (linker.load_layer_group, linker.load_threads) == (layers, threads)
+    assert (executor is not None) == parallel
 
 
 def test_opt_in_namespace_and_legacy_default(monkeypatch):

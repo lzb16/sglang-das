@@ -52,7 +52,7 @@ from sglang.srt.utils import freeze_gc, get_device_module
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
 
-DEFAULT_LOAD_LAYER_GROUP = 8
+DEFAULT_LOAD_LAYER_GROUP = 1
 DEFAULT_LOAD_THREADS = 4
 
 DFS_BATCH_GET_TIMEOUT = -1607
@@ -314,9 +314,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             1,
             int(extra_config.get("linker_load_layer_group", DEFAULT_LOAD_LAYER_GROUP)),
         )
-        self.load_threads = max(
-            1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
-        )
         # Explicit backend JSON wins over the environment. Invalid environment
         # values must reach the same validation collectives on every rank.
         if "direct_storage_page_size" in extra_config:
@@ -520,6 +517,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.read_plan_reuse_ranges,
             )
         self._initialize_read_layout()
+        default_load_threads = DEFAULT_LOAD_THREADS if self.read_layout_enabled else 1
+        self.load_threads = max(
+            1, int(extra_config.get("linker_load_threads", default_load_threads))
+        )
         prefetch_enabled = self._resolve_host_prefetch_enabled(
             params, requested=self.host_prefetch_enabled
         )
@@ -581,9 +582,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
         self.stats = {"lookup": 0, "load": 0, "offload": 0}
-        self.load_io_executor = ThreadPoolExecutor(
-            self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
-        )
+        if (self.load_layer_group > 1 or self.load_threads > 1) and not (
+            self.read_plan_enabled or self.grouped_storage
+        ):
+            self.load_io_executor = ThreadPoolExecutor(
+                self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
+            )
+            logger.info(
+                "Mooncake layer-wise %s loads: layer_group=%d threads=%d",
+                "ReadLayout" if self.read_layout_enabled else "range",
+                self.load_layer_group,
+                self.load_threads,
+            )
         self.load_thread = threading.Thread(
             target=self.load_thread_func,
             daemon=True,
@@ -628,6 +638,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     # Defaults for instances built without __init__ (unit-test fixtures).
     session_refresh_age_s = 0.0
+    load_io_executor: ThreadPoolExecutor | None = None
 
     def _disable_refresh_skip_for_groups(self) -> None:
         group_semantics = getattr(self.storage, "_can_use_group_semantics", None)
@@ -782,6 +793,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     "Mooncake package does not support compact layout reads"
                 )
             return
+        from mooncake.store import ReadComponent, ReadKeyMapping, ReadLayout
+
+        self._read_layout_types = ReadComponent, ReadKeyMapping, ReadLayout
         logger.info("Mooncake compact layout reads enabled (Python layer scheduling)")
 
     def register_buffers(self) -> None:
@@ -1519,7 +1533,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 ready_event.synchronize()
             return self._load_grouped_layer_wise(counter_index, request_transfers)
         started = []
-        futures: list[list[Future]] = []
         success = False
         read_plan_enabled = getattr(self, "read_plan_enabled", False)
         read_layout_enabled = getattr(self, "read_layout_enabled", False)
@@ -1580,28 +1593,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 success = True
                 return success
 
-            if read_layout_enabled:
-                self._load_with_read_layout(counter_index, batches, maybe_fail)
+            if self.load_io_executor is not None:
+                self._read_layer_groups(counter_index, batches, maybe_fail)
             else:
-                groups = [
-                    range(start, min(start + self.load_layer_group, self.num_layers))
-                    for start in range(0, self.num_layers, self.load_layer_group)
-                ]
-                for group in groups:
-                    group_futures = []
-                    futures.append(group_futures)
-                    for name, (keys, locations) in batches.items():
-                        meta = self._group_range_meta(name, locations, group)
-                        if meta is not None:
-                            maybe_fail(name, f"layers={group.start}..{group.stop - 1}")
-                            group_futures.extend(
-                                self._submit_range_gets(name, keys, *meta)
-                            )
-                for group, group_futures in zip(groups, futures):
-                    for future in group_futures:
-                        future.result()
-                    for layer in group:
-                        self.layer_done_counter.complete(counter_index, layer)
+                for layer in range(self.num_layers):
+                    self._read_layer(batches, layer, maybe_fail)
+                    self.layer_done_counter.complete(counter_index, layer)
             success = True
             logger.info(
                 "Mooncake direct linker load completed: requests=%d layers=%d pools=%s",
@@ -1610,12 +1607,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 {name.value: len(keys) for name, (keys, _) in batches.items()},
             )
         except BaseException as error:
-            # Failure wakes consumers, which may release the destination rows.
-            # Stop every submitted write before publishing it.
-            pending = [future for group_futures in futures for future in group_futures]
-            for future in pending:
-                future.cancel()
-            wait(pending)
             self.layer_done_counter.fail(counter_index, error)
             logger.exception("Mooncake layer-wise load batch failed")
         finally:
@@ -1659,6 +1650,58 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             f"failed={len(failed)}, results={result}"
         )
 
+    def _read_layer(self, batches, layer: int, maybe_fail) -> None:
+        if getattr(self, "read_layout_enabled", False):
+            self._read_layer_layouts(batches, layer, maybe_fail)
+            return
+        for name, (keys, locations) in batches.items():
+            meta = self.pools[name].get_prepared_layer_range_meta(locations, layer)
+            if meta is None:
+                continue
+            where = f"layer={layer}"
+            maybe_fail(name, where)
+            self._range_get(name, keys, *meta, where=where)
+
+    def _read_layer_groups(self, counter_index: int, batches, maybe_fail) -> None:
+        groups = [
+            range(start, min(start + self.load_layer_group, self.num_layers))
+            for start in range(0, self.num_layers, self.load_layer_group)
+        ]
+        futures: list[list[Future]] = []
+        read_layout_enabled = getattr(self, "read_layout_enabled", False)
+        try:
+            for group in groups:
+                group_futures = []
+                futures.append(group_futures)
+                where = f"layers={group.start}..{group.stop - 1}"
+                for name, (keys, locations) in batches.items():
+                    if read_layout_enabled:
+                        group_futures.extend(
+                            self._submit_layout_gets(
+                                name, keys, locations, group, maybe_fail, where
+                            )
+                        )
+                    else:
+                        meta = self._group_range_meta(name, locations, group)
+                        if meta is not None:
+                            maybe_fail(name, where)
+                            group_futures.extend(
+                                self._submit_range_gets(name, keys, *meta)
+                            )
+            for group, group_futures in zip(groups, futures):
+                for future in group_futures:
+                    future.result()
+                for layer in group:
+                    self.layer_done_counter.complete(counter_index, layer)
+        except BaseException:
+            # Failure wakes consumers, which may recycle the destination rows.
+            # Stop every submitted write before publishing it or ending sessions.
+            pending = [future for group_futures in futures for future in group_futures]
+            for future in pending:
+                future.cancel()
+            wait(pending)
+            raise
+
     def _group_range_meta(self, name: PoolName, locations: np.ndarray, group: range):
         merged = None
         for layer in group:
@@ -1692,75 +1735,141 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 offsets[start : start + step],
             )
 
-    def _range_get(self, name: PoolName, keys, ptrs, sizes, offsets) -> None:
+    def _range_get(
+        self, name: PoolName, keys, ptrs, sizes, offsets, *, where=""
+    ) -> None:
         result = self.storage.store.batch_get_into_multi_buffer_ranges(
             keys, ptrs, sizes, offsets
         )
         expected = [sum(item) for item in sizes]
         if result is None or isinstance(result, int) or list(result) != expected:
             self._report_range_read_timeout(result)
+            context = f", {where}" if where else ""
             raise RuntimeError(
-                f"Mooncake range get failed for pool={name}: "
+                f"Mooncake range get failed for pool={name}{context}: "
                 f"transferred={result}, expected={expected}"
             )
 
-    def _load_with_read_layout(self, counter_index: int, batches, maybe_fail) -> None:
-        from mooncake.store import ReadComponent, ReadKeyMapping, ReadLayout
+    def _read_layer_layouts(self, batches, layer: int, maybe_fail) -> None:
+        layouts = []
+        expected_results = []
+        where = f"layer={layer}"
+        for name, (keys, locations) in batches.items():
+            metadata = self._build_read_layout_components(name, layer)
+            if metadata is None:
+                continue
+            maybe_fail(name, where)
+            layout, expected = self._make_read_layout(name, keys, locations, *metadata)
+            layouts.append(layout)
+            expected_results.append(expected)
+        self._read_layouts(layouts, expected_results, where)
 
-        for layer in range(self.num_layers):
+    def _submit_layout_gets(
+        self, name: PoolName, keys, locations, group: range, maybe_fail, where: str
+    ) -> Iterator[Future]:
+        layers = []
+        for layer in group:
+            metadata = self._build_read_layout_components(name, layer)
+            if metadata is not None:
+                layers.append(metadata)
+        if not layers:
+            return
+
+        if self.pools[name].packed:
+            # One key per row covers every range in the group.
+            layers = [
+                (
+                    [component for components, _ in layers for component in components],
+                    [size for _, sizes in layers for size in sizes],
+                )
+            ]
+            keys_per_row = 1
+        else:
+            # Each layer keeps its per-component key mapping within the native batch.
+            keys_per_row = len(layers[0][0])
+            if any(len(components) != keys_per_row for components, _ in layers):
+                raise ValueError(
+                    f"Inconsistent Mooncake layout for pool={name}, {where}"
+                )
+        if len(keys) != len(locations) * keys_per_row:
+            raise ValueError(
+                f"Invalid Mooncake layout key count for pool={name}, {where}"
+            )
+        if not locations:
+            return
+
+        maybe_fail(name, where)
+        step = -(-len(locations) // self.load_threads)
+        for start in range(0, len(locations), step):
+            stop = start + step
+            shard_keys = keys[start * keys_per_row : stop * keys_per_row]
+            shard_locations = locations[start:stop]
             layouts = []
-            expected = []
-            for name, (keys, locations) in batches.items():
-                pool = self.pools[name]
-                items = pool.get_layer_range_components(layer)
-                if not items:
-                    continue
-                maybe_fail(name, f"layer={layer}")
-                layouts.append(
-                    ReadLayout(
-                        keys=keys,
-                        rows=locations,
-                        key_mapping=(
-                            ReadKeyMapping.PER_ROW
-                            if pool.packed
-                            else ReadKeyMapping.PER_ROW_COMPONENT
-                        ),
-                        components=[
-                            ReadComponent(
-                                destination_base=base,
-                                destination_stride=stride,
-                                byte_count=size,
-                                source_offset=offset,
-                            )
-                            for base, stride, size, offset in items
-                        ],
-                    )
+            expected_results = []
+            for components, sizes in layers:
+                layout, expected = self._make_read_layout(
+                    name, shard_keys, shard_locations, components, sizes
                 )
-                expected.append(
-                    [sum(item[2] for item in items)] * len(keys)
-                    if pool.packed
-                    else [item[2] for _ in locations for item in items]
+                layouts.append(layout)
+                expected_results.append(expected)
+            yield self.load_io_executor.submit(
+                self._read_layouts, layouts, expected_results, where
+            )
+
+    def _build_read_layout_components(self, name: PoolName, layer: int):
+        items = self.pools[name].get_layer_range_components(layer)
+        if not items:
+            return None
+        component_type = self._read_layout_types[0]
+        components = [
+            component_type(
+                destination_base=base,
+                destination_stride=stride,
+                byte_count=size,
+                source_offset=offset,
+            )
+            for base, stride, size, offset in items
+        ]
+        return components, [size for _, _, size, _ in items]
+
+    def _make_read_layout(self, name: PoolName, keys, locations, components, sizes):
+        _, mapping_type, layout_type = self._read_layout_types
+        packed = self.pools[name].packed
+        layout = layout_type(
+            keys=keys,
+            rows=locations,
+            key_mapping=(
+                mapping_type.PER_ROW if packed else mapping_type.PER_ROW_COMPONENT
+            ),
+            components=components,
+        )
+        return layout, (name, len(keys), len(locations), sizes)
+
+    def _read_layouts(self, layouts, expected_results, where: str) -> None:
+        if not layouts:
+            return
+        results = self.storage.store.batch_get_into_layouts(layouts)
+        if not isinstance(results, (list, tuple)) or len(results) != len(layouts):
+            raise RuntimeError("Mooncake layout get returned invalid layout results")
+        for (name, count, row_count, sizes), transferred in zip(
+            expected_results, results
+        ):
+            if not isinstance(transferred, (list, tuple)) or len(transferred) != count:
+                self._report_range_read_timeout(*results)
+                raise RuntimeError(
+                    f"Mooncake layout get failed for pool={name}, {where}: "
+                    f"transferred={transferred}, expected_count={count}"
                 )
-            if layouts:
-                result = self.storage.store.batch_get_into_layouts(layouts)
-                if (
-                    not isinstance(result, (list, tuple))
-                    or len(result) != len(expected)
-                ):
-                    raise RuntimeError(
-                        "Mooncake layout get returned invalid layout results"
-                    )
-                if any(
-                    not isinstance(transferred, (list, tuple))
-                    or list(transferred) != sizes
-                    for transferred, sizes in zip(result, expected)
-                ):
-                    self._report_range_read_timeout(*result)
-                    raise RuntimeError(
-                        f"Mooncake layout get failed for layer={layer}: "
-                        f"transferred={result}, expected={expected}"
-                    )
-            self.layer_done_counter.complete(counter_index, layer)
+            expected = (
+                [sum(sizes)] * count if self.pools[name].packed else sizes * row_count
+            )
+            actual = transferred if isinstance(transferred, list) else list(transferred)
+            if actual != expected:
+                self._report_range_read_timeout(*results)
+                raise RuntimeError(
+                    f"Mooncake layout get failed for pool={name}, {where}: "
+                    f"transferred={transferred}, expected={expected}"
+                )
 
     def _finish_prefetch_metrics(self, rids: list[str], success: bool) -> None:
         pending_load_tokens = getattr(self, "pending_load_tokens", {})
@@ -2254,6 +2363,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_thread.join()
         for thread in self.host_prefetch_threads:
             thread.join()
-        self.load_io_executor.shutdown()
+        if self.load_io_executor is not None:
+            self.load_io_executor.shutdown()
         logger.info("Mooncake direct linker stats: %s", self.stats)
         self.storage.close()
