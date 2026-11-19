@@ -517,6 +517,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
     def _report_dfs_operation_timeout(self, capability: str, error: int) -> None:
         self.storage._report_dfs_operation_timeout(capability, error)
 
+    def _report_range_read_timeout(self, *result_groups: object) -> None:
+        # Report one DFS I/O timeout per native batch. Admission backpressure
+        # is local to the client and does not affect DFS health.
+        if any(
+            isinstance(group, (list, tuple)) and DFS_BATCH_GET_TIMEOUT in group
+            for group in result_groups
+        ):
+            self._report_dfs_operation_timeout("read", DFS_BATCH_GET_TIMEOUT)
+
     def _dfs_read_policy_allows_read(self) -> bool:
         getter = getattr(self.storage, "get_local_dfs_health_policy", None)
         if not callable(getter):
@@ -1495,6 +1504,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     or isinstance(result, int)
                     or list(result) != expected
                 ):
+                    self._report_range_read_timeout(result)
                     raise RuntimeError(
                         f"Mooncake range get failed for pool={name}, "
                         f"layer={layer}: transferred={result}, "
@@ -1541,7 +1551,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 )
             if layouts:
                 result = self.storage.store.batch_get_into_layouts(layouts)
-                if result is None or list(map(list, result)) != expected:
+                if not isinstance(result, (list, tuple)) or len(result) != len(expected):
+                    raise RuntimeError("Mooncake layout get returned invalid layout results")
+                if any(
+                    not isinstance(transferred, (list, tuple)) or list(transferred) != sizes
+                    for transferred, sizes in zip(result, expected)
+                ):
+                    self._report_range_read_timeout(*result)
                     raise RuntimeError(
                         f"Mooncake layout get failed for layer={layer}: "
                         f"transferred={result}, expected={expected}"
@@ -1637,7 +1653,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         maybe_fail("aggregated", "complete_page")
         if layouts:
             result = self.storage.store.batch_get_into_layouts(layouts)
-            if result is None or list(map(list, result)) != expected:
+            if not isinstance(result, (list, tuple)) or len(result) != len(expected):
+                raise RuntimeError("Mooncake layout get returned invalid layout results")
+            if any(
+                not isinstance(transferred, (list, tuple)) or list(transferred) != sizes
+                for transferred, sizes in zip(result, expected)
+            ):
+                self._report_range_read_timeout(*result)
                 raise RuntimeError(
                     "Mooncake page-wise layout get failed: "
                     f"transferred={result}, expected={expected}"
@@ -1699,6 +1721,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         expected = [sum(item) for item in all_sizes]
         if result is None or isinstance(result, int) or list(result) != expected:
+            self._report_range_read_timeout(result)
             pool_counts = {str(name): len(keys) for name, (keys, _) in batches.items()}
             raise RuntimeError(
                 "Mooncake aggregated range get failed for "
