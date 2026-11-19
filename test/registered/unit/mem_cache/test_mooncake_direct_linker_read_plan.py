@@ -9,6 +9,8 @@ import torch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+    DFS_BATCH_GET_ADMISSION_TIMEOUT,
+    DFS_BATCH_GET_TIMEOUT,
     MooncakeDirectLinker,
     ReadPlanLoadCounter,
 )
@@ -20,7 +22,7 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
-    def _layout_linker(self, *, packed=True, bad_result=False):
+    def _layout_linker(self, *, packed=True):
         linker = self._read_plan_linker(prefetch=False)
         linker.read_plan_enabled = False
         linker.read_layout_enabled = True
@@ -52,7 +54,7 @@ class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
             [0, 0] if packed else [0, 0, 0, 0]
         )
         linker.storage.store.batch_get_into_layouts.return_value = (
-            [[-707]] if bad_result else [[4, 4]] if packed else [[2, 2, 2, 2]]
+            [[4, 4]] if packed else [[2, 2, 2, 2]]
         )
         transfers = [
             [
@@ -98,15 +100,30 @@ class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
                 )
 
     def test_read_layout_failure_releases_sessions_without_exposing_layer(self):
-        linker, transfers, native = self._layout_linker(bad_result=True)
-        with patch.dict("sys.modules", {"mooncake.store": native}), self.assertLogs(
-            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
-            level="ERROR",
-        ):
-            self.assertFalse(linker.load_layer_wise(0, transfers))
-        linker.storage.store.batch_get_session_end.assert_called_once()
-        linker.layer_done_counter.fail.assert_called_once()
-        linker.layer_done_counter.complete.assert_not_called()
+        # Incomplete results fail before publication. A later short read
+        # leaves an already published layer available.
+        for bad_result, failed_layer in (([], 0), ([[4, 3]], 1)):
+            with self.subTest(result=bad_result, layer=failed_layer):
+                linker, transfers, native = self._layout_linker()
+                store = linker.storage.store
+                store.batch_get_into_layouts.side_effect = (
+                    [[[4, 4]]] * failed_layer + [bad_result]
+                )
+                with patch.dict("sys.modules", {"mooncake.store": native}), self.assertLogs(
+                    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+                    level="ERROR",
+                ):
+                    self.assertFalse(linker.load_layer_wise(0, transfers))
+
+                self.assertEqual(
+                    store.batch_get_into_layouts.call_count, failed_layer + 1
+                )
+                store.batch_get_session_end.assert_called_once_with(["a", "b"])
+                linker.layer_done_counter.fail.assert_called_once()
+                self.assertEqual(
+                    linker.layer_done_counter.complete.call_args_list,
+                    [call(0, layer) for layer in range(failed_layer)],
+                )
 
     def test_read_layout_skips_unmapped_layers(self):
         linker, transfers, native = self._layout_linker()
@@ -534,6 +551,83 @@ class TestMooncakeDirectLinkerReadPlan(CustomTestCase):
                 call.end(["kv", "swa"]),
             ],
         )
+
+    def test_range_reads_report_dfs_io_timeout(self):
+        transfers = [
+            [PoolTransfer(name=PoolName.KV, keys=["a", "b"], host_indices=[0, 1])]
+        ]
+        for page_wise in (False, True):
+            with self.subTest(page_wise=page_wise):
+                store = Mock()
+                store.batch_get_session_start.return_value = [0, 0]
+                store.batch_get_into_multi_buffer_ranges.return_value = [DFS_BATCH_GET_TIMEOUT] * 2
+                linker = self._legacy_load_linker(store)
+                linker.enable_page_wise_load = page_wise
+                linker.page_wise_load_threshold = 1
+                linker.pools[PoolName.KV].get_prepared_layer_range_meta = Mock(
+                    return_value=([[100], [108]], [[8], [8]], [[0], [0]])
+                )
+
+                with self.assertLogs(
+                    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+                    level="ERROR",
+                ):
+                    self.assertFalse(linker.load_layer_wise(0, transfers))
+
+                linker.storage._report_dfs_operation_timeout.assert_called_once_with(
+                    "read", DFS_BATCH_GET_TIMEOUT
+                )
+                linker.layer_done_counter.fail.assert_called_once()
+                linker.layer_done_counter.complete.assert_not_called()
+                store.batch_get_session_end.assert_called_once_with(["a", "b"])
+
+
+
+    def test_compact_read_checks_every_pool_before_completing_a_layer(self):
+        transfers = [
+            [
+                PoolTransfer(name=PoolName.KV, keys=["kv"], host_indices=[0]),
+                PoolTransfer(name=PoolName.SWA, keys=["swa"], host_indices=[1]),
+            ]
+        ]
+        cases = (
+            (
+                [[DFS_BATCH_GET_ADMISSION_TIMEOUT], [DFS_BATCH_GET_ADMISSION_TIMEOUT]],
+                False,
+            ),
+            ([[DFS_BATCH_GET_ADMISSION_TIMEOUT], [DFS_BATCH_GET_TIMEOUT]], True),
+        )
+        for results, report_timeout in cases:
+            with self.subTest(results=results):
+                store = Mock()
+                store.batch_get_session_start.return_value = [0, 0]
+                store.batch_get_into_layouts.return_value = results
+                linker = self._legacy_load_linker(store)
+                linker.read_layout_enabled = True
+                for name, size in ((PoolName.KV, 8), (PoolName.SWA, 4)):
+                    pool = linker.pools[name]
+                    pool.get_layer_range_components = Mock(return_value=[(100, 8, size, 0)])
+                    pool.packed = True
+                store_module = types.ModuleType("mooncake.store")
+                store_module.ReadComponent = types.SimpleNamespace
+                store_module.ReadLayout = types.SimpleNamespace
+                store_module.ReadKeyMapping = types.SimpleNamespace(PER_ROW="packed")
+                with patch.dict("sys.modules", {"mooncake.store": store_module}), self.assertLogs(
+                    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+                    level="ERROR",
+                ):
+                    self.assertFalse(linker.load_layer_wise(0, transfers))
+
+                layouts = store.batch_get_into_layouts.call_args.args[0]
+                self.assertEqual([layout.keys for layout in layouts], [["kv"], ["swa"]])
+                report = linker.storage._report_dfs_operation_timeout
+                if report_timeout:
+                    report.assert_called_once_with("read", DFS_BATCH_GET_TIMEOUT)
+                else:
+                    report.assert_not_called()
+                linker.layer_done_counter.fail.assert_called_once()
+                linker.layer_done_counter.complete.assert_not_called()
+                store.batch_get_session_end.assert_called_once_with(["kv", "swa"])
 
     def test_layer_ranges_preserve_layout_and_row_order(self):
         buffers = [torch.zeros((6, width), dtype=torch.uint8) for width in (3, 5)]

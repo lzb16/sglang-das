@@ -457,6 +457,29 @@ def test_load_failure_closes_sessions_and_reports_failure(failure):
     assert all(f.done() for f in linker.layer_done_counter.futures[counter])
 
 
+def test_grouped_load_reports_dfs_io_timeout(monkeypatch):
+    error = direct_module.DFS_BATCH_GET_TIMEOUT
+    linker = make_linker()
+    transfers = expanded(linker, transfer(["a", "b"], [0, 1]))
+    assert linker._offload_grouped(transfers)
+
+    reported = []
+    linker.storage._dfs_health_manager = SimpleNamespace(
+        report_operation_timeout=lambda capability, code: reported.append(
+            (capability, code)
+        )
+    )
+    store = linker.storage.store
+    monkeypatch.setattr(
+        store, "batch_get_into_multi_buffer_ranges", lambda keys, *_: [error] * len(keys)
+    )
+
+    counter = linker.layer_done_counter.update_producer()
+    assert not linker._load_grouped_layer_wise(counter, [transfers])
+    assert not store.sessions
+    assert reported == [("read", error)]
+
+
 def test_short_put_result_is_not_success():
     linker = make_linker()
     linker.storage.store.short_put = True
