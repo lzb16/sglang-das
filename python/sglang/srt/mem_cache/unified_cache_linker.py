@@ -28,6 +28,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+import numpy as np
 import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -234,26 +235,31 @@ class DevicePoolEntry:
             items.append((base_ptr, row_stride, size, offsets[buffer_index]))
         return items
 
-    def get_prepared_layer_range_meta(self, locations: list[int], layer: int):
+    def get_prepared_layer_range_meta(
+        self, locations: list[int] | np.ndarray, layer: int
+    ):
+        """Range metadata for one layer, one nested list per object.
+
+        Every row emits the same (size, offset) items, so all rows share one
+        read-only list each; the pointers are affine in the row.
+        """
         items = self.get_layer_range_components(layer)
         if items is None:
             return None
-        ptrs, sizes, offsets = [], [], []
-        for row in locations:
-            row_ptrs = [
-                base_ptr + row * row_stride for base_ptr, row_stride, _, _ in items
-            ]
-            row_sizes = [size for _, _, size, _ in items]
-            row_offsets = [offset for _, _, _, offset in items]
-            if self.packed:
-                ptrs.append(row_ptrs)
-                sizes.append(row_sizes)
-                offsets.append(row_offsets)
-            else:
-                ptrs.extend([[value] for value in row_ptrs])
-                sizes.extend([[value] for value in row_sizes])
-                offsets.extend([[value] for value in row_offsets])
-        return ptrs, sizes, offsets
+
+        base = np.array([item[0] for item in items], dtype=np.int64)
+        stride = np.array([item[1] for item in items], dtype=np.int64)
+        rows = np.asarray(locations, dtype=np.int64)
+        ptrs = rows[:, None] * stride + base
+        row_sizes = [item[2] for item in items]
+        row_offsets = [item[3] for item in items]
+        if self.packed:
+            return ptrs.tolist(), [row_sizes] * len(rows), [row_offsets] * len(rows)
+        return (
+            ptrs.reshape(-1, 1).tolist(),
+            [[value] for value in row_sizes] * len(rows),
+            [[value] for value in row_offsets] * len(rows),
+        )
 
 
 class DevicePoolGroup:
@@ -331,6 +337,8 @@ class UnifiedCacheLinker(ABC):
     """External KV store reached directly from the device pools."""
 
     layer_done_counter: object
+    # Opt in only when every rank's lookup returns an ascending dense prefix.
+    lookup_has_dense_prefix = False
 
     @abstractmethod
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
@@ -866,10 +874,19 @@ class UnifiedCacheLinkerWrapper:
         """Intersect the per-rank sets of restorable prefix lengths and return the
         longest one, or 0 when the ranks share none beyond the device prefix.
 
-        A rank's set is sparse, so reducing per-rank maxima could land on a
-        length that only some ranks can restore. On a 0/1 mask MIN is AND, which
-        makes the reduction an intersection.
+        For dense prefixes the common boundary is the minimum local boundary.
+        For sparse sets MIN on a 0/1 mask computes the intersection.
         """
+        if getattr(self.cache_linker, "lookup_has_dense_prefix", False) is True:
+            boundary = torch.tensor(
+                min(num_pages, restorable[-1]) if restorable else 0, dtype=torch.int
+            )
+            self.cache._all_reduce_attn_groups(boundary, torch.distributed.ReduceOp.MIN)
+            pages = int(boundary.item())
+            common_pages = pages if pages > device_hit_pages else 0
+            emit(self, "common_hit", pages=common_pages)
+            return common_pages
+
         mask = torch.zeros(num_pages + 1, dtype=torch.int)
         for pages in restorable:
             if device_hit_pages < pages <= num_pages:
