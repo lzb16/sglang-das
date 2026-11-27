@@ -77,6 +77,12 @@ def inject_dfs_health_config(
     resolved_extra_config[DFS_HEALTH_CONFIG_KEY] = resolve_dfs_health_config(
         resolved_extra_config.get(DFS_HEALTH_CONFIG_KEY), server_args=server_args
     )
+    resolved_extra_config["_mooncake_dfs_mount_check"] = {
+        "disabled": bool(
+            getattr(server_args, "disable_mooncake_dfs_mount_check", False)
+        ),
+        "endpoint": getattr(server_args, "mooncake_dfs_mount_check_endpoint", None),
+    }
     return resolved_extra_config
 
 
@@ -101,6 +107,7 @@ class _NativeProbeCall:
     thread: threading.Thread | None = None
     result: int | Exception | None = None
     timed_out: bool = False
+    mount_epoch: int = 0
 
 
 class MooncakeDfsHealthManager:
@@ -112,6 +119,8 @@ class MooncakeDfsHealthManager:
         config: dict[str, int] | None = None,
         *,
         defer_policy_application: bool = False,
+        mount_root: str | None = None,
+        mount_endpoint: str | None = None,
     ):
         self._store = store
         self._defer_policy_application = defer_policy_application
@@ -139,6 +148,24 @@ class MooncakeDfsHealthManager:
         self._read_error = 0
         self._write_error = 0
         self._effective_policy = (False, False)
+        self._mount_enabled = mount_root is not None
+        self._mount_present = not self._mount_enabled
+        self._mount_blocked = self._mount_enabled
+        self._mount_epoch = 0
+        self._mount_subscriber = None
+        self._lifecycle_lock = threading.Lock()
+        if self._mount_enabled:
+            from sglang.srt.mem_cache.storage.mooncake_store.dfs_mount_health import (
+                MountHealthSubscriber,
+            )
+
+            if not mount_endpoint:
+                raise ValueError(
+                    "POSIX DFS mount inspection requires a global service endpoint"
+                )
+            self._mount_subscriber = MountHealthSubscriber(
+                mount_endpoint, mount_root, config, self._on_mount_state
+            )
 
         for method in (
             "probe_dfs_read",
@@ -155,15 +182,20 @@ class MooncakeDfsHealthManager:
         self._apply_policy(False, False)
 
     def start(self) -> None:
-        if self._thread is not None:
-            return
-        self._thread = threading.Thread(
-            target=self._run, name="mooncake-dfs-health", daemon=True
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._thread is not None or self._stop.is_set():
+                return
+            if self._mount_subscriber is not None:
+                self._mount_subscriber.start()
+            self._thread = threading.Thread(
+                target=self._run, name="mooncake-dfs-health", daemon=True
+            )
+            self._thread.start()
 
     def close(self) -> None:
         self._stop.set()
+        if self._mount_subscriber is not None:
+            self._mount_subscriber.close()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=max(1.0, float(self._interval_s) + 1.0))
@@ -190,7 +222,7 @@ class MooncakeDfsHealthManager:
         reopen reads while the filesystem is still not writable.
         """
         with self._lock:
-            allow_write = self._write_state == AVAILABLE
+            allow_write = self._mount_present and self._write_state == AVAILABLE
             return (
                 self._read_state == AVAILABLE and allow_write,
                 allow_write,
@@ -199,13 +231,28 @@ class MooncakeDfsHealthManager:
     def apply_effective_policy(self, allow_read: bool, allow_write: bool) -> None:
         """Apply a scheduler-coordinated policy to this rank's native client."""
         allow_write = bool(allow_write)
-        policy = (bool(allow_read) and allow_write, allow_write)
+        requested = (bool(allow_read) and allow_write, allow_write)
         with self._policy_lock:
-            if policy == self._effective_policy:
-                return
             old_policy = self._effective_policy
-            self._apply_policy(*policy)
-            self._effective_policy = policy
+            while True:
+                with self._lock:
+                    generation = self._generation
+                    write_ok = not self._mount_enabled or (
+                        self._mount_present and self._write_state == AVAILABLE
+                    )
+                    read_ok = not self._mount_enabled or self._read_state == AVAILABLE
+                    policy = (
+                        requested[0] and write_ok and read_ok,
+                        requested[1] and write_ok,
+                    )
+                if policy != self._effective_policy:
+                    self._apply_policy(*policy)
+                    self._effective_policy = policy
+                with self._lock:
+                    if generation == self._generation:
+                        break
+            if old_policy == policy:
+                return
         logger.warning(
             "Mooncake DFS effective policy transition: "
             "old_read=%s old_write=%s new_read=%s new_write=%s",
@@ -224,9 +271,7 @@ class MooncakeDfsHealthManager:
                 changed = self._read_state != UNAVAILABLE
                 self._read_state = UNAVAILABLE
                 self._read_successes = 0
-                self._read_failures = max(
-                    self._read_failures, self._failure_threshold
-                )
+                self._read_failures = max(self._read_failures, self._failure_threshold)
                 self._read_error = int(error)
             else:
                 changed = self._write_state != UNAVAILABLE
@@ -270,6 +315,12 @@ class MooncakeDfsHealthManager:
         )
 
     def probe_once(self) -> DfsHealthSnapshot:
+        with self._lock:
+            mount_epoch = self._mount_epoch
+            blocked = self._mount_blocked
+        if blocked:
+            self.apply_effective_policy(False, False)
+            return self.snapshot()
         # Launch both operations before waiting for either one. Each operation has
         # its own deadline and in-flight slot, so a stuck read cannot delay or
         # change the write result (and vice versa).
@@ -281,6 +332,8 @@ class MooncakeDfsHealthManager:
         write_ok = write_error == 0
 
         with self._lock:
+            if self._mount_blocked or mount_epoch != self._mount_epoch:
+                return self.snapshot_unlocked()
             old_read = self._read_state
             old_write = self._write_state
             self._read_state, self._read_successes, self._read_failures = (
@@ -308,7 +361,7 @@ class MooncakeDfsHealthManager:
             allow_read = self._read_state == AVAILABLE and allow_write
             snapshot = self.snapshot_unlocked()
 
-        if (read_changed or write_changed) and not self._defer_policy_application:
+        if not self._defer_policy_application:
             self.apply_effective_policy(allow_read, allow_write)
         if read_changed:
             logger.warning(
@@ -337,8 +390,10 @@ class MooncakeDfsHealthManager:
 
     def _start_native_probe(
         self, capability: str, method_name: str
-    ) -> _NativeProbeCall:
-        with self._probe_lock:
+    ) -> _NativeProbeCall | None:
+        with self._lock, self._probe_lock:
+            if self._mount_blocked:
+                return None
             existing = self._probe_calls[capability]
             if existing is not None:
                 return existing
@@ -346,6 +401,7 @@ class MooncakeDfsHealthManager:
                 capability=capability,
                 done=threading.Event(),
                 started_at=time.monotonic(),
+                mount_epoch=self._mount_epoch,
             )
 
             def invoke() -> None:
@@ -373,7 +429,9 @@ class MooncakeDfsHealthManager:
             call.thread.start()
             return call
 
-    def _collect_native_probe(self, call: _NativeProbeCall) -> int:
+    def _collect_native_probe(self, call: _NativeProbeCall | None) -> int:
+        if call is None:
+            return -1
         remaining = max(
             0.0,
             self._probe_timeout_s - (time.monotonic() - call.started_at),
@@ -398,7 +456,7 @@ class MooncakeDfsHealthManager:
             timed_out = call.timed_out
             if self._probe_calls[call.capability] is call:
                 self._probe_calls[call.capability] = None
-        if timed_out:
+        if timed_out or call.mount_epoch != self._mount_epoch:
             return -1
         if isinstance(result, Exception):
             logger.error(
@@ -450,6 +508,30 @@ class MooncakeDfsHealthManager:
                 "Mooncake set_dfs_access_policy failed: "
                 f"read={allow_read}, write={allow_write}, error={rc}"
             )
+
+    def _on_mount_state(self, present: bool) -> None:
+        with self._lock:
+            old = self._mount_present
+            if old != present:
+                self._mount_present = present
+                self._mount_blocked = not present
+                self._generation += 1
+                if not present:
+                    self._mount_epoch += 1
+                    self._read_state = self._write_state = UNAVAILABLE
+                    self._read_successes = self._write_successes = 0
+                    self._read_failures = self._write_failures = 0
+            generation = self._generation
+        if old != present:
+            logger.warning(
+                "DFS mount subscriber state changed: %s -> %s generation=%s",
+                old,
+                present,
+                generation,
+            )
+        if not present:
+            # Retry failed closure even if the mount boolean stayed false.
+            self.apply_effective_policy(False, False)
 
     def _run(self) -> None:
         while not self._stop.is_set():
