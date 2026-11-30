@@ -51,6 +51,7 @@ class MemoryStore:
         self.delay = None
         self.started = threading.Event()
         self.exists_calls = []
+        self.plans = []
 
     def batch_is_exist(self, keys):
         self.exists_calls.append(list(keys))
@@ -331,6 +332,67 @@ def test_opt_in_namespace_and_legacy_default(monkeypatch):
     assert grouped.storage.config_prefix.startswith("tenant_model_l3p128v1_")
 
 
+@pytest.mark.parametrize("page_wise", [False, True])
+def test_packed_dsa_page_round_trip(monkeypatch, page_wise):
+    monkeypatch.setenv("SGLANG_MOONCAKE_READ_LAYOUT", "0")
+    kv = [torch.full((128, 1), fill, dtype=torch.uint8) for fill in (17, 31)]
+    indexer = [
+        torch.tensor([[fill, 27], [0, 0]], dtype=torch.uint8) for fill in (13, 29)
+    ]
+    pool = SimpleNamespace(
+        page_size=64, layer_num=2, kv_buffer=kv, index_k_with_scale_buffer=indexer
+    )
+    pool_group = _build_dsa_device_pool_group(pool, page_size=64)
+    with monkeypatch.context() as constructor_patches:
+        linker = construct_linker(
+            constructor_patches,
+            pool_group=pool_group,
+            page_wise=page_wise,
+            range_config={"linker_load_layer_group": 2},
+        )
+    linker.page_wise_load_threshold = 1
+    linker.storage._dfs_health_manager = None
+    objects = linker.storage.store.objects
+    legacy_key = "tenant_model_page_tp0_cp0_pp0_k"
+    packed_key = "tenant_model_page_tp0_cp0_pp0_p"
+    legacy_value = bytes(132)
+    objects[legacy_key] = legacy_value
+
+    write = PoolTransfer(PoolName.KV, keys=["page"], device_indices=torch.arange(64))
+    try:
+        assert linker.lookup("packed", [write]) == []
+        assert linker.storage.store.exists_calls == [[packed_key]]
+        assert linker.storage.batch_set_v2(expanded(linker, write)) == {
+            PoolName.KV: [True]
+        }
+        assert objects == {
+            legacy_key: legacy_value,
+            packed_key: b"".join(
+                data[:64].numpy().tobytes() + index[0].numpy().tobytes()
+                for data, index in zip(kv, indexer)
+            ),
+        }
+        del objects[legacy_key]
+        linker.storage.store.exists_calls.clear()
+        assert linker.lookup("packed", [write]) == [1]
+        assert linker.storage.store.exists_calls == [[packed_key]]
+
+        for data in kv:
+            data[64:].zero_()
+        read = PoolTransfer(
+            PoolName.KV, keys=write.keys, device_indices=torch.arange(64, 128)
+        )
+        counter = linker.layer_done_counter.update_producer()
+        assert linker.load_layer_wise(counter, [expanded(linker, read)])
+        for data, index in zip(kv, indexer):
+            torch.testing.assert_close(data[64:], data[:64])
+            torch.testing.assert_close(index[1], index[0])
+        assert linker.storage.store.get_calls[0][0] == [packed_key]
+        assert linker.storage.store.get_calls[0][2] == [[0, 64, 66, 130]]
+    finally:
+        linker.load_io_executor.shutdown()
+
+
 @pytest.mark.parametrize("size", [True, "128", 0, 65, 512])
 def test_invalid_storage_size_rejected(monkeypatch, size):
     with pytest.raises(ValueError, match="direct_storage_page_size"):
@@ -433,6 +495,101 @@ def test_shared_prefix_load_deduplicates_sessions_but_writes_both_destinations()
             assert torch.equal(
                 buffer[6 * span : 7 * span], buffer[10 * span : 11 * span]
             )
+    assert not linker.storage.store.sessions
+
+
+@pytest.mark.parametrize(
+    "size,start", [(128, 0), (128, 1)] + [(256, i) for i in range(4)]
+)
+def test_grouped_range_restores_subpages_and_shared_destinations(size, start):
+    """A partial L1 hit must retain the page's absolute offset in its object."""
+    linker = make_linker(storage_page_size=size)
+    width = size // 64
+    keys = list("abcd"[:width])
+    sources = [7, 2, 5, 3][:width]
+    assert linker._offload_grouped(
+        expanded(linker, transfer(keys, sources, pages_per_object=width))
+    )
+    targets = list(range(8, 8 + width - start))
+    expected = {}
+    for name, pool in linker.pools.items():
+        span = 1 if name == PoolName.INDEXER else 64
+        expected[name] = [
+            [buffer[src * span : (src + 1) * span].clone() for buffer in pool.kv_buffer]
+            for src in sources[start:]
+        ]
+        for buffer in pool.kv_buffer:
+            for row in targets + [6]:
+                buffer[row * span : (row + 1) * span].zero_()
+    reads = [
+        expanded(
+            linker,
+            transfer(keys[start:], targets, start=start, pages_per_object=width),
+        ),
+        expanded(
+            linker,
+            transfer(keys[-1:], [6], start=width - 1, pages_per_object=width),
+        ),
+    ]
+    linker.layer_done_counter = LayerWiseLoadCounter(linker.num_layers)
+    counter = linker.layer_done_counter.update_producer()
+    linker.layer_done_counter.set_consumer(counter)
+    assert linker.load_layer_wise(counter, reads)
+    for layer in range(linker.num_layers):
+        linker.layer_done_counter.wait_until(layer)
+    assert not linker.storage.store.sessions
+    for name, pool in linker.pools.items():
+        span = 1 if name == PoolName.INDEXER else 64
+        for target, gold in zip(targets + [6], expected[name] + [expected[name][-1]]):
+            for buffer, value in zip(pool.kv_buffer, gold):
+                assert torch.equal(buffer[target * span : (target + 1) * span], value)
+
+
+def test_grouped_range_failure_releases_sessions_without_ready_layer():
+    linker = make_linker()
+    transfers = expanded(linker, transfer(["a", "b"], [0, 1]))
+    assert linker._offload_grouped(transfers)
+    linker.layer_done_counter = LayerWiseLoadCounter(linker.num_layers)
+    counter = linker.layer_done_counter.update_producer()
+    linker.storage.store.fail_get = True
+    assert not linker.load_layer_wise(counter, [transfers])
+    assert all(
+        f.done() and f.exception() is not None
+        for f in linker.layer_done_counter.futures[counter]
+    )
+    assert not linker.storage.store.sessions
+
+
+def test_grouped_range_keeps_distinct_object_keys_paired_with_rows():
+    linker = make_linker(storage_page_size=256)
+    assert linker._offload_grouped(
+        expanded(linker, transfer(list("abcdefgh"), list(range(8)), pages_per_object=4))
+    )
+    keys = ["h", "d", "f", "b"]
+    halves = [3, 3, 1, 1]
+    targets = [11, 8, 10, 9]
+    read = PoolTransfer(
+        name=PoolName.KV,
+        keys=keys,
+        storage_refs=[
+            StoragePageRef(anchor, half, 4)
+            for anchor, half in zip(["h", "d", "h", "d"], halves)
+        ],
+        device_indices=torch.cat(
+            [torch.arange(row * 64, (row + 1) * 64) for row in targets]
+        ),
+    )
+    linker.layer_done_counter = LayerWiseLoadCounter(linker.num_layers)
+    counter = linker.layer_done_counter.update_producer()
+    assert linker.load_layer_wise(counter, [expanded(linker, read)])
+    for name, pool in linker.pools.items():
+        span = 1 if name == PoolName.INDEXER else 64
+        for dst, src in zip(targets, [7, 3, 5, 1]):
+            for buffer in pool.kv_buffer:
+                assert torch.equal(
+                    buffer[dst * span : (dst + 1) * span],
+                    buffer[src * span : (src + 1) * span],
+                )
     assert not linker.storage.store.sessions
 
 

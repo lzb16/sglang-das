@@ -272,7 +272,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 and next(iter(components)).name == "FULL"
                 and hasattr(kvcache, "index_k_with_scale_buffer")
                 and self.pool_group.is_mla_backend
-                # These paths still interpret hashes as individual GPU pages.
                 # Agree on unsupported combinations before starting any I/O.
                 and not self.host_prefetch_enabled
                 and not self.read_layout_enabled
@@ -2238,32 +2237,35 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 )
         return bool(success)
 
+    def _prepare_grouped_read_batches(self, request_transfers):
+        # Deduplicate sessions by object, retaining every GPU destination.
+        batches = {}
+        for transfers in request_transfers:
+            self._validate_grouped_transfers(transfers)
+            for transfer in transfers:
+                rows = self.pools[transfer.name].prepare_locations(
+                    transfer.host_indices
+                )
+                if len(rows) != len(transfer.storage_refs):
+                    raise ValueError("Grouped load locations differ from references.")
+                objects = batches.setdefault(transfer.name, {})
+                for ref, row in zip(transfer.storage_refs, rows):
+                    objects.setdefault(ref.key, []).append((row, ref.half))
+        return {
+            name: (
+                self._storage_object_keys(list(objects), PoolTransfer(name=name)),
+                list(objects.values()),
+            )
+            for name, objects in batches.items()
+        }
+
     def _load_grouped_layer_wise(self, counter_index, request_transfers):
         started = []
         success = False
         maybe_fail = arm_load_failure_injection(self.tp_rank)
         try:
-            # One session entry per object, with potentially many GPU
-            # destinations if requests share a prefix or only adopt one half.
-            batches = {}
-            for transfers in request_transfers:
-                self._validate_grouped_transfers(transfers)
-                for transfer in transfers:
-                    rows = self.pools[transfer.name].prepare_locations(
-                        transfer.host_indices
-                    )
-                    if len(rows) != len(transfer.storage_refs):
-                        raise ValueError(
-                            "Grouped load locations differ from references."
-                        )
-                    objects = batches.setdefault(transfer.name, {})
-                    for ref, row in zip(transfer.storage_refs, rows):
-                        objects.setdefault(ref.key, []).append((row, ref.half))
-            prepared = {}
-            for name, objects in batches.items():
-                transfer = PoolTransfer(name=name)
-                keys = self._storage_object_keys(list(objects), transfer)
-                prepared[name] = (keys, list(objects.values()))
+            prepared = self._prepare_grouped_read_batches(request_transfers)
+            for keys, _ in prepared.values():
                 # Retain every successful session even if a sibling key fails.
                 results = self.storage.store.batch_get_session_start(keys)
                 if results is None or isinstance(results, int):
