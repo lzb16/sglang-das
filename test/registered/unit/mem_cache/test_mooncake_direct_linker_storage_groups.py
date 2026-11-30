@@ -163,7 +163,6 @@ def make_linker(device="cpu", *, aligned=False, storage_page_size=128):
     linker.page_size = 64
     linker.tp_rank = 0
     linker.host_prefetch_enabled = False
-    linker.read_plan_enabled = False
     linker.enable_page_wise_load = False
     linker.num_layers = 4
     linker.pool_group = DevicePoolGroup(entries, num_layers=4, page_size=64)
@@ -251,21 +250,29 @@ def construct_linker(
         ("0", True, False, False, None, False, None, False),
         ("1", True, False, False, None, True, None, True),
         ("1", False, False, False, None, RuntimeError, None, False),
-        (None, True, True, False, None, False, None, False),
-        ("1", True, True, False, None, ValueError, None, False),
+        (None, True, True, False, None, True, None, True),
+        ("1", True, True, False, None, True, None, True),
         (None, True, False, True, None, True, None, True),
-        ("1", True, False, True, None, ValueError, None, False),
+        ("1", True, False, True, None, True, None, True),
         (None, True, False, False, 128, False, None, False),
         ("1", True, False, False, 128, ValueError, None, False),
         ("0", True, False, False, None, False, (4, 1), True),
         ("1", True, False, False, None, True, (1, 1), False),
         ("1", True, False, False, None, True, (1, 4), True),
         ("0", True, False, False, 128, False, (4, 4), False),
-        ("0", True, True, False, None, False, (4, 4), False),
+        ("0", True, True, False, None, False, (4, 4), True),
     ],
 )
 def test_read_layout_selection(
-    monkeypatch, flag, supported, read_plan, page_wise, size, expected, grouping, parallel
+    monkeypatch,
+    flag,
+    supported,
+    read_plan,
+    page_wise,
+    size,
+    expected,
+    grouping,
+    parallel,
 ):
     if flag is None:
         monkeypatch.delenv("SGLANG_MOONCAKE_READ_LAYOUT", raising=False)
@@ -303,7 +310,9 @@ def test_read_layout_selection(
             "linker_load_layer_group": layers,
             "linker_load_threads": threads,
         }
-    linker = construct_linker(monkeypatch, size, page_wise=page_wise, range_config=config)
+    linker = construct_linker(
+        monkeypatch, size, page_wise=page_wise, range_config=config
+    )
     executor = linker.load_io_executor
     if executor is not None:
         executor.shutdown()
@@ -336,10 +345,9 @@ def test_unsupported_pp_rejected(monkeypatch):
 @pytest.mark.parametrize(
     "flag", ["SGLANG_MOONCAKE_READ_PLAN", "SGLANG_MOONCAKE_READ_PLAN_REUSE_RANGES"]
 )
-def test_grouped_read_plan_rejected_before_io(monkeypatch, flag):
+def test_grouped_retired_read_plan_flags_are_ignored(monkeypatch, flag):
     monkeypatch.setenv(flag, "1")
-    with pytest.raises(ValueError, match="ReadPlan and ReadLayout disabled"):
-        construct_linker(monkeypatch, 128)
+    assert construct_linker(monkeypatch, 128).grouped_storage
 
 
 def test_grouped_waiting_queue_prefetch_rejected_before_io(monkeypatch):
@@ -491,7 +499,9 @@ def test_grouped_load_reports_dfs_io_timeout(monkeypatch):
     )
     store = linker.storage.store
     monkeypatch.setattr(
-        store, "batch_get_into_multi_buffer_ranges", lambda keys, *_: [error] * len(keys)
+        store,
+        "batch_get_into_multi_buffer_ranges",
+        lambda keys, *_: [error] * len(keys),
     )
 
     counter = linker.layer_done_counter.update_producer()
