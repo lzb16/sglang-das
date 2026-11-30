@@ -2,6 +2,8 @@ import ctypes
 import sys
 import threading
 import time
+from contextlib import contextmanager
+from dataclasses import replace
 from queue import Queue
 from types import SimpleNamespace
 
@@ -52,6 +54,14 @@ class MemoryStore:
         self.started = threading.Event()
         self.exists_calls = []
         self.plans = []
+        self.session_start_calls = []
+        self.session_end_calls = []
+        self.prefetch_calls = []
+        self.prefetched = {}
+        self.prefetch_source = "dfs"
+        self.fail_prefetch = False
+        self.prefetch_started = threading.Event()
+        self.prefetch_release = None
 
     def batch_is_exist(self, keys):
         self.exists_calls.append(list(keys))
@@ -74,13 +84,39 @@ class MemoryStore:
         return result[:-1] if self.short_put else result
 
     def batch_get_session_start(self, keys):
+        self.session_start_calls.append(list(keys))
         result = []
         for key in keys:
+            self.prefetched.pop(key, None)
             exists = key in self.objects
             if exists:
                 self.sessions.add(key)
             result.append(0 if exists else -1)
         return result
+
+    def batch_get_session_start_with_sources(self, keys):
+        return self.batch_get_session_start(keys), [self.prefetch_source] * len(keys)
+
+    def batch_get_session_refresh(self, keys):
+        return [0 if key in self.sessions else -1 for key in keys]
+
+    def batch_get_session_prefetch(self, keys):
+        self.prefetch_calls.append(list(keys))
+        self.prefetch_started.set()
+        if self.prefetch_release is not None:
+            assert self.prefetch_release.wait(10)
+        if self.fail_prefetch:
+            return [-1] * len(keys)
+        for key in keys:
+            assert key in self.sessions
+            self.prefetched[key] = self.objects[key]
+        return [0] * len(keys)
+
+    def dfs_prefetch_arena_available(self):
+        return True
+
+    def disable_dfs_prefetch(self):
+        return 0
 
     def batch_get_into_multi_buffer_ranges(self, keys, ptrs, sizes, offsets):
         self.get_calls.append((list(keys), sizes, offsets))
@@ -89,7 +125,7 @@ class MemoryStore:
         result = []
         for key, pointers, lengths, starts in zip(keys, ptrs, sizes, offsets):
             assert key in self.sessions
-            blob = self.objects[key]
+            blob = self.prefetched.get(key, self.objects.get(key))
             total = 0
             for pointer, size, offset in zip(pointers, lengths, starts):
                 value = blob[offset : offset + size]
@@ -102,8 +138,10 @@ class MemoryStore:
         return result
 
     def batch_get_session_end(self, keys):
+        self.session_end_calls.append(list(keys))
         for key in keys:
             self.sessions.remove(key)
+            self.prefetched.pop(key, None)
 
 
 def make_linker(device="cpu", *, aligned=False, storage_page_size=128):
@@ -180,6 +218,7 @@ def make_linker(device="cpu", *, aligned=False, storage_page_size=128):
     linker.storage.mha_suffix = "tp0_cp0_pp0"
     linker.storage.config_prefix = "test_l3p128v1"
     linker.storage._use_group_semantics = False
+    linker.storage._dfs_health_manager = None
     linker.storage._replicate_config_cls = SimpleNamespace
     linker.offload_queue = Queue()
     linker.offload_results = Queue()
@@ -412,9 +451,13 @@ def test_grouped_retired_read_plan_flags_are_ignored(monkeypatch, flag):
     assert construct_linker(monkeypatch, 128).grouped_storage
 
 
-def test_grouped_waiting_queue_prefetch_rejected_before_io(monkeypatch):
-    with pytest.raises(ValueError, match="DFS prefetch"):
-        construct_linker(monkeypatch, 128, host_prefetch=True)
+@pytest.mark.parametrize("size", [128, 256])
+def test_grouped_waiting_queue_prefetch_can_be_enabled(monkeypatch, size):
+    monkeypatch.setenv("SGLANG_MOONCAKE_READ_PLAN", "1")
+    linker = construct_linker(monkeypatch, size, host_prefetch=True)
+    assert linker.host_prefetch_enabled
+    assert isinstance(linker.layer_done_counter, LayerWiseLoadCounter)
+    assert linker.grouped_storage
 
 
 def transfer(keys, physical_pages, start=0, pages_per_object=2):
@@ -430,6 +473,176 @@ def transfer(keys, physical_pages, start=0, pages_per_object=2):
 
 def expanded(linker, t):
     return linker.pool_group.resolve_transfers([t])
+
+
+def enable_prefetch(linker):
+    linker.host_prefetch_enabled = True
+    linker.host_prefetch_lock = threading.Lock()
+    linker.session_lock = threading.Lock()
+    linker.prepared_load_sessions = {}
+    linker.session_refcounts = {}
+    linker.session_sources = {}
+    linker.session_lease_base = {}
+    linker.host_prefetch_entries = {}
+    linker.host_prefetch_generation = 0
+    linker.host_prefetch_queue = Queue()
+    linker.host_prefetch_limit = 8
+
+
+@contextmanager
+def prefetch_worker(linker):
+    worker = threading.Thread(target=linker.host_prefetch_thread_func, daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        linker.host_prefetch_queue.put(None)
+        worker.join(15)
+        assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("size", [128, 256])
+def test_both_prefetch_entrypoints_snapshot_absolute_group_offsets(size):
+    linker = make_linker(storage_page_size=size)
+    enable_prefetch(linker)
+    original = PoolTransfer(name=PoolName.KV, keys=["b", "c", "d"])
+    wrapper = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
+    wrapper.cache_linker = linker
+    wrapper.cache = SimpleNamespace(
+        page_size=64,
+        _components_tuple=(
+            SimpleNamespace(build_external_linker_transfer=lambda *args: original),
+        ),
+        _all_reduce_attn_groups=lambda *args: None,
+    )
+    wrapper._waiting_queue_prefetch_enabled = True
+    hit = SimpleNamespace(tail_hashes=["b", "c", "d"], device_hit_len=64)
+    wrapper.hit_markers = {"rid": hit}
+    wrapper.host_prefetch_hits = {}
+    wrapper.pending_host_prefetch_submissions = {}
+    req = SimpleNamespace(rid="rid")
+    job = wrapper.prepare_host_prefetch(req)
+    assert job.locally_eligible
+    assert wrapper.prefetch_to_host(req)
+    queued = linker.host_prefetch_entries["rid"]["transfers"][0]
+    original.keys.clear()
+    expected = make_storage_refs(["b", "c", "d"], 1, size // 64)
+    for snapshot in (job.transfers[0], queued):
+        assert snapshot.storage_refs == expected
+        assert snapshot.keys == ["b", "c", "d"]
+        assert snapshot.device_indices is None and snapshot.host_indices is None
+    linker.cancel_host_prefetch("rid")
+
+
+@pytest.mark.parametrize("size", [128, 256])
+def test_grouped_prefetch_shared_cancel_then_partial_restore(size):
+    """Canceling a peer cannot end the object session or discard its prefetched bytes."""
+    linker = make_linker(storage_page_size=size)
+    width = size // 64
+    keys = list("abcd"[:width])
+    write = expanded(linker, transfer(keys, list(range(width)), pages_per_object=width))
+    assert linker._offload_grouped(write)
+    enable_prefetch(linker)
+    lookup = replace(
+        transfer(keys, list(range(width)), pages_per_object=width), device_indices=None
+    )
+    store = linker.storage.store
+    with prefetch_worker(linker):
+        for rid in ("cancel", "keep"):
+            assert linker.submit_host_prefetch(rid, [lookup])
+            linker.host_prefetch_queue.join()
+            assert linker.get_host_prefetch_status(rid) == "dfs_prefetched"
+        assert set(linker.session_refcounts.values()) == {2}
+        assert len(store.session_start_calls) == 1
+        assert set(store.prefetch_calls[0]) == set(store.objects)
+        linker.cancel_host_prefetch("cancel")
+        assert set(linker.session_refcounts.values()) == {1}
+        assert not store.session_end_calls
+        assert linker.revalidate_host_prefetch("keep")
+        assert linker.claim_ready_host_prefetch("keep")
+        counter = linker.layer_done_counter.update_producer()
+        read = expanded(
+            linker,
+            transfer(keys[-1:], [8], start=width - 1, pages_per_object=width),
+        )
+        assert linker.load_layer_wise(counter, [read], request_ids=["keep"])
+    for name, pool in linker.pools.items():
+        span = 1 if name == PoolName.INDEXER else 64
+        for buffer in pool.kv_buffer:
+            assert torch.equal(
+                buffer[8 * span : 9 * span],
+                buffer[(width - 1) * span : width * span],
+            )
+    assert len(store.session_start_calls) == 1
+    assert len(store.session_end_calls) == 1
+    assert not store.sessions and not store.prefetched
+    assert not linker.prepared_load_sessions and not linker.session_refcounts
+    assert not linker.host_prefetch_entries
+
+
+@pytest.mark.parametrize("cancel_during_read", [False, True])
+def test_grouped_prefetch_failure_or_active_cancel_releases_objects(cancel_during_read):
+    linker = make_linker()
+    lookup = transfer(["a", "b"], [0, 1])
+    assert linker._offload_grouped(expanded(linker, lookup))
+    enable_prefetch(linker)
+    store = linker.storage.store
+    store.fail_prefetch = not cancel_during_read
+    if cancel_during_read:
+        store.prefetch_release = threading.Event()
+    with prefetch_worker(linker):
+        assert linker.submit_host_prefetch(
+            "rid", [replace(lookup, device_indices=None)]
+        )
+        if cancel_during_read:
+            try:
+                assert store.prefetch_started.wait(10)
+                linker.cancel_host_prefetch("rid")
+                assert store.sessions  # The worker still owns the in-flight buffer.
+            finally:
+                store.prefetch_release.set()
+        linker.host_prefetch_queue.join()
+        if not cancel_during_read:
+            assert linker.get_host_prefetch_status("rid") == "failed"
+            linker.cancel_host_prefetch("rid")
+    assert not store.sessions and not store.prefetched
+    assert not linker.session_refcounts and not linker.prepared_load_sessions
+    assert not linker.host_prefetch_entries
+
+
+def test_grouped_borrowed_read_failure_releases_request_sessions():
+    linker = make_linker()
+    transfers = expanded(linker, transfer(["a", "b"], [0, 1]))
+    assert linker._offload_grouped(transfers)
+    enable_prefetch(linker)
+    assert linker._prepare_expanded_load("rid", transfers)
+    counter = linker.layer_done_counter.update_producer()
+    linker.storage.store.fail_get = True
+    assert not linker.load_layer_wise(counter, [transfers], request_ids=["rid"])
+    assert not linker.storage.store.sessions
+    assert not linker.session_refcounts and not linker.prepared_load_sessions
+
+
+def test_grouped_memory_only_prefetch_revalidates_object_keys():
+    linker = make_linker()
+    lookup = transfer(["a", "b"], [0, 1])
+    assert linker._offload_grouped(expanded(linker, lookup))
+    enable_prefetch(linker)
+    store = linker.storage.store
+    store.prefetch_source = "memory"
+    with prefetch_worker(linker):
+        assert linker.submit_host_prefetch(
+            "rid", [replace(lookup, device_indices=None)]
+        )
+        linker.host_prefetch_queue.join()
+        assert linker.get_host_prefetch_status("rid") == "no_prefetch_needed"
+        assert not store.prefetch_calls and not store.sessions
+        assert linker.revalidate_no_prefetch_needed("rid")
+        assert set(store.exists_calls[-1]) == set(store.objects)
+        store.objects.pop(next(iter(store.objects)))
+        assert not linker.revalidate_no_prefetch_needed("rid")
+        linker.cancel_host_prefetch("rid")
+    assert not linker.prepared_load_sessions and not linker.session_refcounts
 
 
 @pytest.mark.parametrize(

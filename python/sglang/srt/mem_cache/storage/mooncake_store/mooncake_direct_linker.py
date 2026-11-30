@@ -273,7 +273,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 and hasattr(kvcache, "index_k_with_scale_buffer")
                 and self.pool_group.is_mla_backend
                 # Agree on unsupported combinations before starting any I/O.
-                and not self.host_prefetch_enabled
                 and not self.read_layout_enabled
                 and all(
                     entry.name in (PoolName.KV, PoolName.INDEXER)
@@ -310,7 +309,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 "direct_storage_page_size / SGLANG_HICACHE_DIRECT_STORAGE_PAGE_SIZE "
                 "must agree across CP/TP ranks; 128 or 256 "
                 "requires GPU page_size=64, DSA FULL-only packed pools and PP1, "
-                "with waiting-queue DFS prefetch and ReadLayout disabled."
+                "with ReadLayout disabled."
             )
         # FULL feeds both KV and indexer with ALL_PAGES. Use the model-wide
         # component set so every CP/TP rank chooses the same collective shape.
@@ -849,14 +848,22 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return False
         return self._prepare_expanded_load(rid, expanded)
 
+    def _transfer_session_keys(self, transfer: PoolTransfer) -> list[str]:
+        if getattr(self, "grouped_storage", False):
+            groups = group_storage_refs(transfer.storage_refs)
+            return self._storage_object_keys([key for key, _ in groups], transfer)
+        keys, _ = self.storage._get_hybrid_page_component_keys(
+            list(transfer.keys), transfer
+        )
+        return self.storage._tag_keys(keys)
+
     def _prepare_expanded_load(self, rid: str, expanded: list[PoolTransfer]) -> bool:
+        if getattr(self, "grouped_storage", False):
+            self._validate_grouped_transfers(expanded)
         keys = []
         seen = set()
         for transfer in expanded:
-            component_keys, _ = self.storage._get_hybrid_page_component_keys(
-                list(transfer.keys), transfer
-            )
-            for key in self.storage._tag_keys(component_keys):
+            for key in self._transfer_session_keys(transfer):
                 if key not in seen:
                     seen.add(key)
                     keys.append(key)
@@ -1511,10 +1518,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         request_ids: list[str] | None = None,
         ready_event=None,
     ) -> bool:
-        if getattr(self, "grouped_storage", False):
-            if ready_event is not None:
-                ready_event.synchronize()
-            return self._load_grouped_layer_wise(counter_index, request_transfers)
         started = []
         success = False
         page_wise = False
@@ -1523,13 +1526,28 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             if self.host_prefetch_enabled:
                 if request_ids is None:
                     raise ValueError("Prefetched loads require request IDs")
-                for rid in request_ids:
+                for rid, transfers in zip(request_ids, request_transfers, strict=True):
                     with self.session_lock:
                         prepared = rid in self.prepared_load_sessions
+                        if prepared and getattr(self, "grouped_storage", False):
+                            self._validate_grouped_transfers(transfers)
+                            held = set(self.prepared_load_sessions[rid])
+                            prepared = all(
+                                key in held
+                                for transfer in transfers
+                                for key in self._transfer_session_keys(transfer)
+                            )
                     if not prepared:
                         raise RuntimeError(
                             f"Load admitted without prepared session: rid={rid}"
                         )
+            if getattr(self, "grouped_storage", False):
+                if ready_event is not None:
+                    ready_event.synchronize()
+                success = self._load_grouped_layer_wise(
+                    counter_index, request_transfers
+                )
+                return success
             batches: dict[PoolName, tuple[list[str], list[int]]] = {}
             for transfers in request_transfers:
                 for transfer in transfers:
@@ -2266,6 +2284,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         try:
             prepared = self._prepare_grouped_read_batches(request_transfers)
             for keys, _ in prepared.values():
+                if self.host_prefetch_enabled:
+                    continue  # The request owns the borrowed object sessions.
                 # Retain every successful session even if a sibling key fails.
                 results = self.storage.store.batch_get_session_start(keys)
                 if results is None or isinstance(results, int):

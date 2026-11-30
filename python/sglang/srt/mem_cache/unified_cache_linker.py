@@ -510,7 +510,7 @@ class UnifiedCacheLinkerWrapper:
         # this dict or the cache tree.
         self.pending_host_prefetch_submissions: (
             dict[str, tuple[PreparedHostPrefetch, ExternalCacheHitMarker]] | None
-        ) = {} if self._waiting_queue_prefetch_enabled else None
+        ) = ({} if self._waiting_queue_prefetch_enabled else None)
         # Loads in flight, each pinning its inserted endpoint until DMA
         # completes. The anchor is the request's node before the load, so a
         # failed load can walk back exactly the chain it published. Under PP
@@ -583,6 +583,33 @@ class UnifiedCacheLinkerWrapper:
         if tracked or pending is not None:
             self.cache_linker.cancel_host_prefetch(rid)
 
+    def _build_host_prefetch_transfers(self, hit) -> list[PoolTransfer]:
+        refs = None
+        if self.grouped_storage:
+            refs = make_storage_refs(
+                hit.tail_hashes,
+                hit.device_hit_len // self.cache.page_size,
+                self.storage_group_pages,
+            )
+            if len(refs) != len(hit.tail_hashes):
+                raise ValueError("Prefetch hit ends inside a storage object.")
+        transfers = []
+        for component in self.cache._components_tuple:
+            transfer = component.build_external_linker_transfer(
+                LinkerTransferPhase.LOOKUP, None, hit.tail_hashes
+            )
+            if transfer is None:
+                return []
+            # The worker owns its CPU metadata; admission may rematch the hit.
+            transfers.append(
+                replace(
+                    transfer,
+                    keys=list(transfer.keys) if transfer.keys is not None else None,
+                    storage_refs=list(refs) if refs is not None else None,
+                )
+            )
+        return transfers
+
     def prepare_host_prefetch(self, req: Req) -> PreparedHostPrefetch:
         """Build a request-local snapshot without issuing any collectives."""
         hit = self.hit_markers.get(req.rid)
@@ -590,30 +617,8 @@ class UnifiedCacheLinkerWrapper:
         locally_eligible = hit is not None
         if hit is not None:
             try:
-                for component in self.cache._components_tuple:
-                    transfer = component.build_external_linker_transfer(
-                        LinkerTransferPhase.LOOKUP, None, hit.tail_hashes
-                    )
-                    if transfer is None:
-                        locally_eligible = False
-                        break
-                    # LOOKUP transfers are CPU metadata only. Copy their
-                    # mutable key lists so the worker owns its snapshot.
-                    transfers.append(
-                        PoolTransfer(
-                            name=transfer.name,
-                            host_indices=transfer.host_indices,
-                            device_indices=transfer.device_indices,
-                            keys=(
-                                list(transfer.keys)
-                                if transfer.keys is not None
-                                else None
-                            ),
-                            hit_policy=transfer.hit_policy,
-                            nodes_to_load=transfer.nodes_to_load,
-                            indices_from_pool=transfer.indices_from_pool,
-                        )
-                    )
+                transfers = self._build_host_prefetch_transfers(hit)
+                locally_eligible = bool(transfers)
             except Exception:
                 locally_eligible = False
 
@@ -655,14 +660,8 @@ class UnifiedCacheLinkerWrapper:
         locally_eligible = hit is not None
         if hit is not None:
             try:
-                for component in self.cache._components_tuple:
-                    transfer = component.build_external_linker_transfer(
-                        LinkerTransferPhase.LOOKUP, None, hit.tail_hashes
-                    )
-                    if transfer is None:
-                        locally_eligible = False
-                        break
-                    transfers.append(transfer)
+                transfers = self._build_host_prefetch_transfers(hit)
+                locally_eligible = bool(transfers)
             except Exception:
                 locally_eligible = False
 
