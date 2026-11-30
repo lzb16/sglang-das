@@ -540,6 +540,24 @@ Prepared/prefetched sessions are reused without another start; request reference
 keep shared keys alive until the last holder releases them. Each read entry keeps
 its own destination and source offset, including repeated keys.
 
+### Grouped storage with waiting-queue prefetch
+
+With GPU `page_size=64`, DSA FULL-only packed pools and PP1, set
+`direct_storage_page_size` to `128` or `256` in
+`--hicache-storage-backend-extra-config` to retain grouped storage objects.
+These objects support `--mooncake-enable-waiting-queue-dfs-prefetch` with the
+grouped Range reader.
+
+Prefetch reads each complete storage object into the host arena. The grouped
+reader borrows the prepared object sessions and restores only the required GPU
+subpages using their original object offsets. Shared sessions remain alive
+until their last request finishes or cancels. A partial restore can therefore
+prefetch more bytes than it ultimately copies to the GPU.
+
+Waiting-queue prefetch still requires FCFS scheduling, a supported serving
+mode, and a Mooncake package with the prefetch APIs and an available arena.
+Keep explicit ReadLayout (`SGLANG_MOONCAKE_READ_LAYOUT=1`) disabled with grouped storage.
+
 An older SGLang caller can keep its existing setup, batch-put, session, and range
 calls with the L4 wheel. It uses the L4 implementation behind those interfaces;
 caller-driven features such as waiting-queue prefetch still require

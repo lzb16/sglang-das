@@ -773,6 +773,64 @@ def test_grouped_range_failure_releases_sessions_without_ready_layer():
     assert not linker.storage.store.sessions
 
 
+@pytest.mark.parametrize("size", [128, 256])
+def test_packed_dsa_grouped_prefetch_range_round_trip(monkeypatch, size):
+    """The packed KV/indexer suffix and multi-buffer layers survive partial reads."""
+    monkeypatch.setenv("SGLANG_MOONCAKE_READ_PLAN", "1")
+    kv = [
+        torch.arange(64 * 8 * w, dtype=torch.int64)
+        .remainder(251)
+        .to(torch.uint8)
+        .reshape(64 * 8, w)
+        for w in (2, 3)
+    ]
+    idx = [
+        torch.arange(8 * w, dtype=torch.int64)
+        .remainder(127)
+        .to(torch.uint8)
+        .reshape(8, w)
+        for w in (5, 7)
+    ]
+    pool = SimpleNamespace(
+        page_size=64, layer_num=2, kv_buffer=kv, index_k_with_scale_buffer=idx
+    )
+    with monkeypatch.context() as constructor_patches:
+        linker = construct_linker(
+            constructor_patches,
+            size,
+            pool_group=_build_dsa_device_pool_group(pool, 64),
+            host_prefetch=True,
+        )
+    width = size // 64
+    keys = list("abcd"[:width])
+    assert linker._offload_grouped(
+        expanded(linker, transfer(keys, list(range(width)), pages_per_object=width))
+    )
+    store = linker.storage.store
+    assert len(store.objects) == 1
+    assert next(iter(store.objects)).endswith("_p")
+    with prefetch_worker(linker):
+        lookup = replace(
+            transfer(keys, list(range(width)), pages_per_object=width),
+            device_indices=None,
+        )
+        assert linker.submit_host_prefetch("packed", [lookup])
+        linker.host_prefetch_queue.join()
+        assert linker.get_host_prefetch_status("packed") == "dfs_prefetched"
+        assert linker.claim_ready_host_prefetch("packed")
+        read = expanded(
+            linker, transfer(keys[-1:], [6], start=width - 1, pages_per_object=width)
+        )
+        counter = linker.layer_done_counter.update_producer()
+        assert linker.load_layer_wise(counter, [read], request_ids=["packed"])
+    for buffers, span in ((kv, 64), (idx, 1)):
+        for buffer in buffers:
+            assert torch.equal(
+                buffer[6 * span : 7 * span], buffer[(width - 1) * span : width * span]
+            )
+    assert not store.sessions and not linker.prepared_load_sessions
+
+
 def test_grouped_range_keeps_distinct_object_keys_paired_with_rows():
     linker = make_linker(storage_page_size=256)
     assert linker._offload_grouped(

@@ -1526,10 +1526,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             if self.host_prefetch_enabled:
                 if request_ids is None:
                     raise ValueError("Prefetched loads require request IDs")
-                for rid, transfers in zip(request_ids, request_transfers, strict=True):
+                grouped = getattr(self, "grouped_storage", False)
+                if grouped and len(request_ids) != len(request_transfers):
+                    raise ValueError(
+                        "Grouped loads require one transfer list per request"
+                    )
+                for index, rid in enumerate(request_ids):
                     with self.session_lock:
                         prepared = rid in self.prepared_load_sessions
-                        if prepared and getattr(self, "grouped_storage", False):
+                        if prepared and grouped:
+                            transfers = request_transfers[index]
                             self._validate_grouped_transfers(transfers)
                             held = set(self.prepared_load_sessions[rid])
                             prepared = all(

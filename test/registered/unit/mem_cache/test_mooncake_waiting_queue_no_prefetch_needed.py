@@ -135,6 +135,7 @@ def _wrapper(cache, cache_linker):
     wrapper = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
     wrapper.cache = cache
     wrapper.cache_linker = cache_linker
+    wrapper.cache_linker.grouped_storage = False
     wrapper._waiting_queue_prefetch_enabled = True
     wrapper.hit_markers = {}
     wrapper.host_prefetch_hits = {}
@@ -207,6 +208,7 @@ class TestDisabledPrefetchMapFastPath(CustomTestCase):
         wrapper = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
         wrapper.cache = cache
         wrapper.cache_linker = MagicMock()
+        wrapper.cache_linker.grouped_storage = False
         wrapper._waiting_queue_prefetch_enabled = False
         wrapper.hit_markers = {}
         wrapper.host_prefetch_hits = _NoPrefetchMapAccess()
@@ -317,6 +319,7 @@ class TestDisabledPrefetchMapFastPath(CustomTestCase):
 
     def test_disabled_wrapper_allocates_no_prefetch_maps_and_resets(self):
         cache = types.SimpleNamespace(
+            page_size=64,
             tree_core=types.SimpleNamespace(),
             write_through_threshold=0,
             _all_reduce_attn_groups=MagicMock(),
@@ -324,13 +327,14 @@ class TestDisabledPrefetchMapFastPath(CustomTestCase):
         )
         cache_linker = MagicMock()
         cache_linker.waiting_queue_prefetch_enabled.return_value = False
+        cache_linker.grouped_storage = False
         with patch(
             "sglang.srt.mem_cache.storage.mooncake_store."
             "mooncake_direct_linker.MooncakeDirectLinker",
             return_value=cache_linker,
         ):
             wrapper = UnifiedCacheLinkerWrapper(
-                cache, types.SimpleNamespace(), types.SimpleNamespace()
+                cache, types.SimpleNamespace(), types.SimpleNamespace(attn_cp_rank=0)
             )
 
         self.assertIsNone(wrapper.host_prefetch_hits)

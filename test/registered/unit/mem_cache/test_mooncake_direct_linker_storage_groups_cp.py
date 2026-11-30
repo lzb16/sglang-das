@@ -14,15 +14,20 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from test_mooncake_direct_linker_storage_groups import (
     construct_linker,
+    enable_prefetch,
     expanded,
     make_linker,
     make_wrapper,
     node,
+    prefetch_worker,
     transfer,
 )
 
 from sglang.srt.mem_cache.storage.mooncake_store import (
     mooncake_direct_linker as direct_module,
+)
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+    LayerWiseLoadCounter,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -178,6 +183,64 @@ def _worker(rank, world, rendezvous, out, storage_size):
             assert detached == [("r", 1, 0)] and not store.sessions
             assert not wrapper.pending_loads
 
+            # A local prefetch miss must cancel every rank before the next admission.
+            store.fail_get = False
+            enable_prefetch(linker)
+            with prefetch_worker(linker):
+                store.fail_prefetch = rank == 7
+                assert linker.submit_host_prefetch("prefetch-miss", [lookup])
+                linker.host_prefetch_queue.join()
+                wrapper._waiting_queue_prefetch_enabled = True
+                hit = SimpleNamespace(device_hit_len=0, tail_hashes=hashes)
+                wrapper.hit_markers = {"prefetch-miss": hit}
+                wrapper.host_prefetch_hits = {"prefetch-miss": hit}
+                empty = torch.empty(0, dtype=torch.int64)
+                wrapper.cache.tree_core = SimpleNamespace(
+                    empty_match_result=SimpleNamespace(device_indices=empty)
+                )
+                # An allocator miss ends the ordinary fallback without GPU work.
+                component = SimpleNamespace(
+                    build_external_linker_transfer=lambda *args: None
+                )
+                with pytest.MonkeyPatch.context() as scoped:
+                    scoped.setattr(wrapper.cache, "_components_tuple", (component,))
+                    result, last_node = wrapper.load_back(
+                        SimpleNamespace(rid="prefetch-miss", last_node=0)
+                    )
+                assert result is empty and last_node == 0
+                assert linker.get_host_prefetch_status("prefetch-miss") is None
+                assert not wrapper.host_prefetch_hits and not wrapper.hit_markers
+                assert not store.sessions and not linker.session_refcounts
+
+                store.fail_prefetch = False
+                assert linker.submit_host_prefetch("combined", [lookup])
+                linker.host_prefetch_queue.join()
+                claimed = torch.tensor(
+                    int(linker.claim_ready_host_prefetch("combined"))
+                )
+                dist.all_reduce(claimed, op=dist.ReduceOp.MIN)
+                assert claimed.item() == 1
+                linker.layer_done_counter = LayerWiseLoadCounter(linker.num_layers)
+                index = linker.layer_done_counter.update_producer()
+                partial = transfer(
+                    hashes[-1:], [10], start=pages - 1, pages_per_object=pages
+                )
+                restored = linker.load_layer_wise(
+                    index, [expanded(linker, partial)], request_ids=["combined"]
+                )
+                success = torch.tensor(int(restored))
+                dist.all_reduce(success, op=dist.ReduceOp.MIN)
+                assert success.item() == 1
+                for name, pool in linker.pools.items():
+                    span = 1 if name.value == "indexer" else 64
+                    for buffer in pool.kv_buffer:
+                        assert torch.equal(
+                            buffer[10 * span : 11 * span],
+                            buffer[physical[-1] * span : (physical[-1] + 1) * span],
+                        )
+                assert not store.sessions and not linker.prepared_load_sessions
+                assert not linker.session_refcounts and not linker.host_prefetch_entries
+
             mismatch = False
             try:
                 wrapper._agree_storage_plan("deliberate-mismatch", [rank == 7])
@@ -194,6 +257,8 @@ def _worker(rank, world, rendezvous, out, storage_size):
                         single_rank_put_failure_common=True,
                         retry_converged=True,
                         single_rank_get_failure_common=True,
+                        single_rank_prefetch_failure_common=True,
+                        grouped_prefetch_read_plan_restored=True,
                         task_mismatch_rejected=True,
                         collectives_in_io_workers=False,
                     )
