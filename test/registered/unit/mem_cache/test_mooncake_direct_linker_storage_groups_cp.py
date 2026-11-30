@@ -258,7 +258,7 @@ def _worker(rank, world, rendezvous, out, storage_size):
                         retry_converged=True,
                         single_rank_get_failure_common=True,
                         single_rank_prefetch_failure_common=True,
-                        grouped_prefetch_read_plan_restored=True,
+                        grouped_prefetch_range_restored=True,
                         task_mismatch_rejected=True,
                         collectives_in_io_workers=False,
                     )

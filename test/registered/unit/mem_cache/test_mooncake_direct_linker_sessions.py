@@ -440,7 +440,7 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
             )
 
         pool = types.SimpleNamespace(
-            prepare_locations=list, get_prepared_layer_range_meta=meta
+            prepare_locations=list, get_prepared_layer_range_meta=meta, packed=False
         )
         linker.pools = {PoolName.KV: pool, PoolName.SWA: pool}
         linker.pool_group = types.SimpleNamespace(
@@ -946,7 +946,7 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
         linker.storage.store = store
         linker.storage._report_dfs_operation_timeout = Mock()
         linker.pools = {
-            name: types.SimpleNamespace(prepare_locations=list)
+            name: types.SimpleNamespace(prepare_locations=list, packed=False)
             for name in (PoolName.KV, PoolName.SWA)
         }
         linker.layer_done_counter = Mock()

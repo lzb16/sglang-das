@@ -1553,102 +1553,110 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 success = self._load_grouped_layer_wise(
                     counter_index, request_transfers
                 )
-                return success
-            batches: dict[PoolName, tuple[list[str], list[int]]] = {}
-            for transfers in request_transfers:
-                for transfer in transfers:
-                    keys, _ = batches.setdefault(transfer.name, ([], []))
-                    component_keys, _ = self.storage._get_hybrid_page_component_keys(
-                        list(transfer.keys), transfer
-                    )
-                    keys.extend(self.storage._tag_keys(component_keys))
-            # Key construction can overlap the previous forward. Open leases
-            # and write the destination rows only after its recorded fence.
-            if ready_event is not None:
-                ready_event.synchronize()
-            # Session identity is key-based; read entries retain every destination.
-            session_keys = list(
-                dict.fromkeys(key for keys, _ in batches.values() for key in keys)
-            )
-            if not self.host_prefetch_enabled and session_keys:
-                keys_to_start = session_keys
-                acquired = []
-                started.append(acquired)
-                for attempt in range(2):
-                    try:
-                        result = list(
-                            self.storage.store.batch_get_session_start(keys_to_start)
-                        )
-                    except BaseException:
-                        # A binding/backend exception may follow a partial start.
-                        acquired.extend(keys_to_start)
-                        raise
-                    acquired.extend(
-                        key for key, code in zip(keys_to_start, result) if code == 0
-                    )
-                    failed = [
-                        key
-                        for i, key in enumerate(keys_to_start)
-                        if i >= len(result) or result[i] != 0
-                    ]
-                    if not failed or len(result) > len(keys_to_start):
-                        break
-                    if attempt == 0:
-                        logger.warning(
-                            "Mooncake get session start partial failure "
-                            "(keys=%d, failed=%d), retrying failed keys once: results=%s",
-                            len(keys_to_start),
-                            len(failed),
-                            result,
-                        )
-                        keys_to_start = failed
-                if failed or len(result) != len(keys_to_start):
-                    failed_get_cache = getattr(self.storage, "failed_get_cache", None)
-                    if failed_get_cache is not None:
-                        failed_get_cache.update_batch([], failed)
-                    raise RuntimeError(
-                        f"Mooncake get session start failed: keys={len(session_keys)}, "
-                        f"failed={len(failed)}, results={result}"
-                    )
-            for transfers in request_transfers:
-                for transfer in transfers:
-                    batches[transfer.name][1].extend(
-                        self.pools[transfer.name].prepare_locations(
-                            transfer.host_indices
-                        )
-                    )
-            # This inspects selected session replicas locally, without restarting
-            # sessions or invalidating their prefetched data. Older wheels are unknown.
-            all_memory = getattr(self.storage.store, "all_get_sessions_memory", None)
-            page_wise = self.enable_page_wise_load
-            if page_wise and callable(all_memory):
-                try:
-                    page_wise = not all_memory(session_keys)
-                except Exception:
-                    logger.warning(
-                        "Mooncake session source inspection failed; treating sources as unknown",
-                        exc_info=True,
-                    )
-            read_layout = getattr(self, "read_layout_enabled", False)
-            if page_wise:
-                if read_layout:
-                    self._load_page_wise_with_read_layout(batches, maybe_fail)
-                else:
-                    self._load_page_wise_ranges(counter_index, batches, maybe_fail)
-                for layer in range(self.num_layers):
-                    self.layer_done_counter.complete(counter_index, layer)
             else:
-                if read_layout:
-                    self._load_with_read_layout(counter_index, batches, maybe_fail)
+                batches: dict[PoolName, tuple[list[str], list[int]]] = {}
+                for transfers in request_transfers:
+                    for transfer in transfers:
+                        keys, _ = batches.setdefault(transfer.name, ([], []))
+                        component_keys, _ = (
+                            self.storage._get_hybrid_page_component_keys(
+                                list(transfer.keys), transfer
+                            )
+                        )
+                        keys.extend(self.storage._tag_keys(component_keys))
+                # Key construction can overlap the previous forward. Open leases
+                # and write the destination rows only after its recorded fence.
+                if ready_event is not None:
+                    ready_event.synchronize()
+                # Session identity is key-based; read entries retain every destination.
+                session_keys = list(
+                    dict.fromkeys(key for keys, _ in batches.values() for key in keys)
+                )
+                if not self.host_prefetch_enabled and session_keys:
+                    keys_to_start = session_keys
+                    acquired = []
+                    started.append(acquired)
+                    for attempt in range(2):
+                        try:
+                            result = list(
+                                self.storage.store.batch_get_session_start(
+                                    keys_to_start
+                                )
+                            )
+                        except BaseException:
+                            # A binding/backend exception may follow a partial start.
+                            acquired.extend(keys_to_start)
+                            raise
+                        acquired.extend(
+                            key for key, code in zip(keys_to_start, result) if code == 0
+                        )
+                        failed = [
+                            key
+                            for i, key in enumerate(keys_to_start)
+                            if i >= len(result) or result[i] != 0
+                        ]
+                        if not failed or len(result) > len(keys_to_start):
+                            break
+                        if attempt == 0:
+                            logger.warning(
+                                "Mooncake get session start partial failure "
+                                "(keys=%d, failed=%d), retrying failed keys once: results=%s",
+                                len(keys_to_start),
+                                len(failed),
+                                result,
+                            )
+                            keys_to_start = failed
+                    if failed or len(result) != len(keys_to_start):
+                        failed_get_cache = getattr(
+                            self.storage, "failed_get_cache", None
+                        )
+                        if failed_get_cache is not None:
+                            failed_get_cache.update_batch([], failed)
+                        raise RuntimeError(
+                            f"Mooncake get session start failed: keys={len(session_keys)}, "
+                            f"failed={len(failed)}, results={result}"
+                        )
+                for transfers in request_transfers:
+                    for transfer in transfers:
+                        batches[transfer.name][1].extend(
+                            self.pools[transfer.name].prepare_locations(
+                                transfer.host_indices
+                            )
+                        )
+                # This inspects selected session replicas locally, without restarting
+                # sessions or invalidating their prefetched data. Older wheels are unknown.
+                all_memory = getattr(
+                    self.storage.store, "all_get_sessions_memory", None
+                )
+                page_wise = self.enable_page_wise_load
+                if page_wise and callable(all_memory):
+                    try:
+                        page_wise = not all_memory(session_keys)
+                    except Exception:
+                        logger.warning(
+                            "Mooncake session source inspection failed; treating sources as unknown",
+                            exc_info=True,
+                        )
+                read_layout = getattr(self, "read_layout_enabled", False)
+                if page_wise:
+                    if read_layout:
+                        self._load_page_wise_with_read_layout(batches, maybe_fail)
+                    else:
+                        self._load_page_wise_ranges(counter_index, batches, maybe_fail)
+                    for layer in range(self.num_layers):
+                        self.layer_done_counter.complete(counter_index, layer)
                 else:
-                    self._load_layer_wise_ranges(counter_index, batches, maybe_fail)
-            success = True
-            logger.info(
-                "Mooncake direct linker load completed: requests=%d layers=%d pools=%s",
-                len(request_transfers),
-                self.num_layers,
-                {name.value: len(keys) for name, (keys, _) in batches.items()},
-            )
+                    if read_layout:
+                        self._load_with_read_layout(counter_index, batches, maybe_fail)
+                    else:
+                        self._load_layer_wise_ranges(counter_index, batches, maybe_fail)
+                success = True
+                logger.info(
+                    "Mooncake direct linker load completed: requests=%d layers=%d pools=%s",
+                    len(request_transfers),
+                    self.num_layers,
+                    {name.value: len(keys) for name, (keys, _) in batches.items()},
+                )
         except BaseException as error:
             self.layer_done_counter.fail(counter_index, error)
             logger.exception("Mooncake layer-wise load batch failed")
@@ -2330,7 +2338,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         finally:
             for keys in started:
                 try:
-                    self.storage.store.batch_get_session_end(keys)
+                    result = self.storage.store.batch_get_session_end(keys)
+                    if result not in (0, None):
+                        raise RuntimeError(f"Mooncake session end failed: {result}")
                 except BaseException as error:
                     self.layer_done_counter.fail(counter_index, error)
                     logger.exception("Mooncake grouped session cleanup failed")

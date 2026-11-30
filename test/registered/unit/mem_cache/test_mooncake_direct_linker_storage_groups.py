@@ -53,7 +53,6 @@ class MemoryStore:
         self.delay = None
         self.started = threading.Event()
         self.exists_calls = []
-        self.plans = []
         self.session_start_calls = []
         self.session_end_calls = []
         self.prefetch_calls = []
@@ -621,6 +620,37 @@ def test_grouped_borrowed_read_failure_releases_request_sessions():
     assert not linker.load_layer_wise(counter, [transfers], request_ids=["rid"])
     assert not linker.storage.store.sessions
     assert not linker.session_refcounts and not linker.prepared_load_sessions
+
+
+@pytest.mark.parametrize("borrowed", [False, True])
+@pytest.mark.parametrize("cleanup_failure", ["code", "exception"])
+def test_grouped_cleanup_failure_is_reported_after_readiness(borrowed, cleanup_failure):
+    linker = make_linker()
+    transfers = expanded(linker, transfer(["a", "b"], [0, 1]))
+    assert linker._offload_grouped(transfers)
+    if borrowed:
+        enable_prefetch(linker)
+        assert linker._prepare_expanded_load("rid", transfers)
+    counter = linker.layer_done_counter.update_producer()
+    futures = linker.layer_done_counter.futures[counter]
+    store = linker.storage.store
+    original_end = store.batch_get_session_end
+
+    def fail_end(keys):
+        assert all(f.done() and f.exception() is None for f in futures)
+        original_end(keys)
+        if cleanup_failure == "exception":
+            raise RuntimeError("injected cleanup failure")
+        return -1
+
+    store.batch_get_session_end = fail_end
+    assert not linker.load_layer_wise(
+        counter, [transfers], request_ids=["rid"] if borrowed else None
+    )
+    assert all(f.exception() is None for f in futures)
+    assert not store.sessions
+    if borrowed:
+        assert not linker.prepared_load_sessions and not linker.session_refcounts
 
 
 def test_grouped_memory_only_prefetch_revalidates_object_keys():
