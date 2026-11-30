@@ -1,15 +1,19 @@
 import ctypes
+import sys
 import threading
 import types
 import unittest
 from queue import Queue
 from unittest.mock import Mock, call, patch
 
+import numpy as np
 import torch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.unified_cache_linker import DevicePoolEntry
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+    DFS_BATCH_GET_ADMISSION_TIMEOUT,
+    DFS_BATCH_GET_TIMEOUT,
     LayerWiseLoadCounter,
     MooncakeDirectLinker,
 )
@@ -71,6 +75,11 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
                 PER_ROW="row", PER_ROW_COMPONENT="component"
             ),
         )
+        linker._read_layout_types = (
+            native.ReadComponent,
+            native.ReadKeyMapping,
+            native.ReadLayout,
+        )
         return linker, transfers, native
 
     def test_read_layout_uses_native_strides_and_preserves_key_mapping(self):
@@ -112,9 +121,12 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
 
     def test_read_layout_failure_releases_sessions_without_exposing_layer(self):
         linker, transfers, native = self._layout_linker(bad_result=True)
-        with patch.dict("sys.modules", {"mooncake.store": native}), self.assertLogs(
-            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
-            level="ERROR",
+        with (
+            patch.dict("sys.modules", {"mooncake.store": native}),
+            self.assertLogs(
+                "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+                level="ERROR",
+            ),
         ):
             self.assertFalse(linker.load_layer_wise(0, transfers))
         linker.storage.store.batch_get_session_end.assert_called_once()
@@ -134,8 +146,8 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
     def _page_layout_linker(self, packed):
         linker = self._session_linker(memory=False, page_wise=True)
         linker.read_layout_enabled = True
-        linker.num_layers = 3
-        linker.layer_done_counter = LayerWiseLoadCounter(3)
+        linker.num_layers = 4
+        linker.layer_done_counter = LayerWiseLoadCounter(4)
         linker.layer_done_counter.update_producer()
         linker.pools = {}
         buffers = []
@@ -144,7 +156,7 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
         for name in (PoolName.KV, PoolName.SWA):
             pool = DevicePoolEntry.__new__(DevicePoolEntry)
             pool.packed = packed
-            pool.layer_mapping = {0: [0, 1], 2: 2}
+            pool.layer_mapping = {0: 0, 2: 1, 3: 2}
             pool.buffer_meta = []
             pool._component_offsets = []
             offset = 0
@@ -417,6 +429,7 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
             return [sum(counts) for counts in sizes]
 
         def meta(locations, layer):
+            locations = [int(row) for row in locations]
             return (
                 [
                     [ctypes.addressof(linker.buffer) + row * 8 + layer * 4]
@@ -438,7 +451,9 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
             return (
                 memory[key]
                 if isinstance(memory, dict)
-                else "memory" if memory else "dfs"
+                else "memory"
+                if memory
+                else "dfs"
             )
 
         store = types.SimpleNamespace(
@@ -453,8 +468,9 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
             batch_get_session_end=Mock(side_effect=end),
             batch_get_into_multi_buffer_ranges=Mock(side_effect=read),
             all_get_sessions_memory=Mock(
-                side_effect=lambda keys: bool(keys)
-                and all(source(key) == "memory" for key in keys)
+                side_effect=lambda keys: (
+                    bool(keys) and all(source(key) == "memory" for key in keys)
+                )
             ),
         )
         linker.storage = types.SimpleNamespace(
@@ -524,9 +540,10 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
                 store.all_get_sessions_memory.side_effect = RuntimeError(
                     "source unavailable"
                 )
-                with patch.dict(
-                    "sys.modules", {"mooncake.store": native}
-                ), self.assertLogs(level="WARNING"):
+                with (
+                    patch.dict("sys.modules", {"mooncake.store": native}),
+                    self.assertLogs(level="WARNING"),
+                ):
                     self.assertTrue(linker.load_layer_wise(0, transfers))
                 store.all_get_sessions_memory.assert_called_once()
                 store.batch_get_session_start.assert_called_once()
@@ -600,11 +617,7 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
                     ["a"]
                 )
                 self.assertEqual(bytes(linker.buffer)[8:24], b"efghmnopabcdijkl")
-                for (
-                    invocation
-                ) in (
-                    linker.storage.store.batch_get_into_multi_buffer_ranges.call_args_list
-                ):
+                for invocation in linker.storage.store.batch_get_into_multi_buffer_ranges.call_args_list:
                     self.assertEqual(invocation.args[0], ["a", "a"])
 
     def test_prefetched_session_is_claimed_and_data_survives_loading(self):
@@ -774,14 +787,17 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
                 self.assertFalse(linker.session_refcounts)
                 store.batch_get_session_end.assert_called_once_with(["a", "b"])
 
-    def test_cancel_releases_only_its_own_reference(self):
+    def test_published_load_cannot_be_cancelled_and_keeps_its_reference(self):
         linker = self._session_linker(prefetch=True)
         transfers = self._transfers()[0]
         self.assertTrue(linker.prepare_load("cancelled", transfers))
         self.assertTrue(linker.prepare_load("live", transfers))
         linker.pending_loads = {"cancelled": transfers}
-        self.assertTrue(linker.cancel_queued_load("cancelled"))
+        self.assertFalse(linker.cancel_queued_load("cancelled"))
+        self.assertIn("cancelled", linker.pending_loads)
+        self.assertEqual(linker.session_refcounts, {"a": 2, "b": 2})
         linker.storage.store.batch_get_session_end.assert_not_called()
+        self.assertTrue(linker.abort_prepared_load("cancelled"))
         self.assertTrue(linker.load_layer_wise(0, [transfers], request_ids=["live"]))
         linker.storage.store.batch_get_session_end.assert_called_once_with(["a", "b"])
 
@@ -923,6 +939,261 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
         self.assertEqual(queued_rid, "rid")
         self.assertEqual(queued_transfers, [transfer])
         linker.host_prefetch_queue.task_done()
+
+    def _legacy_load_linker(self, store):
+        linker = self._session_linker()
+        linker.num_layers = 1
+        linker.storage.store = store
+        linker.storage._report_dfs_operation_timeout = Mock()
+        linker.pools = {
+            name: types.SimpleNamespace(prepare_locations=list)
+            for name in (PoolName.KV, PoolName.SWA)
+        }
+        linker.layer_done_counter = Mock()
+        return linker
+
+    def test_partial_session_start_releases_keys_across_pools(self):
+        store = Mock()
+        store.batch_get_session_end.return_value = 0
+        store.all_get_sessions_memory.return_value = False
+        sessions = set()
+        keys = ["present", "missing"]
+
+        def start(batch):
+            sessions.update(key for key in batch if key != "missing")
+            return [0 if key == "present" else -702 for key in batch]
+
+        store.batch_get_session_start.side_effect = start
+        store.batch_get_session_end.side_effect = sessions.difference_update
+        linker = self._legacy_load_linker(store)
+        transfers = [
+            [
+                PoolTransfer(name=PoolName.KV, keys=["present"], host_indices=[0]),
+                PoolTransfer(name=PoolName.SWA, keys=["missing"], host_indices=[1]),
+            ]
+        ]
+
+        with self.assertLogs(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+            level="ERROR",
+        ):
+            self.assertFalse(linker.load_layer_wise(0, transfers))
+
+        self.assertFalse(sessions)
+        self.assertEqual(
+            store.batch_get_session_start.call_args_list,
+            [call(keys), call(["missing"])],
+        )
+        store.batch_get_session_end.assert_called_once_with(["present"])
+        linker.storage.failed_get_cache.update_batch.assert_called_once_with(
+            [], ["missing"]
+        )
+        linker.layer_done_counter.complete.assert_not_called()
+
+    def test_partial_session_start_retry_exception_releases_current_batch(self):
+        store = Mock()
+        store.batch_get_session_end.return_value = 0
+        store.all_get_sessions_memory.return_value = False
+        sessions = set()
+        retry_error = RuntimeError("retry failed")
+
+        def start(keys):
+            if store.batch_get_session_start.call_count == 1:
+                sessions.add("present")
+                return [0, -702]
+            raise retry_error
+
+        store.batch_get_session_start.side_effect = start
+        store.batch_get_session_end.side_effect = lambda keys: (
+            sessions.difference_update(keys)
+        )
+        linker = self._legacy_load_linker(store)
+        transfers = [
+            [
+                PoolTransfer(
+                    name=PoolName.KV,
+                    keys=["present", "missing"],
+                    host_indices=[0, 1],
+                )
+            ]
+        ]
+
+        with self.assertLogs(
+            "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+            level="ERROR",
+        ):
+            self.assertFalse(linker.load_layer_wise(0, transfers))
+
+        self.assertEqual(sessions, set())
+        store.batch_get_session_start.assert_has_calls(
+            [call(["present", "missing"]), call(["missing"])]
+        )
+        store.batch_get_session_end.assert_called_once_with(["present", "missing"])
+        linker.storage.failed_get_cache.update_batch.assert_not_called()
+        linker.layer_done_counter.fail.assert_called_once_with(0, retry_error)
+        linker.layer_done_counter.complete.assert_not_called()
+
+    def test_combined_session_start_follows_destination_fence(self):
+        store = Mock()
+        store.batch_get_session_end.return_value = 0
+        store.all_get_sessions_memory.return_value = False
+        linker = self._legacy_load_linker(store)
+        events = Mock()
+        events.attach_mock(store.batch_get_session_start, "start")
+        events.attach_mock(store.batch_get_session_end, "end")
+        ready = types.SimpleNamespace(synchronize=events.fence)
+        store.batch_get_session_start.return_value = [0, 0]
+        for name, pool in linker.pools.items():
+            prepare_locations = pool.prepare_locations
+
+            def locations(indices, name=name, prepare=prepare_locations):
+                events.locations(name)
+                return prepare(indices)
+
+            def metadata(rows, layer, name=name):
+                self.assertIsInstance(rows, np.ndarray)
+                self.assertEqual(rows.dtype, np.int64)
+                events.metadata(name, rows.tolist(), layer)
+                return [[int(rows[0])]], [[8]], [[0]]
+
+            pool.prepare_locations = locations
+            pool.get_prepared_layer_range_meta = metadata
+        store.batch_get_into_multi_buffer_ranges.return_value = [8]
+
+        transfers = [
+            [
+                PoolTransfer(name=PoolName.KV, keys=["kv"], host_indices=[0]),
+                PoolTransfer(name=PoolName.SWA, keys=["swa"], host_indices=[1]),
+            ]
+        ]
+
+        self.assertTrue(linker.load_layer_wise(0, transfers, ready_event=ready))
+
+        self.assertEqual(
+            events.mock_calls,
+            [
+                call.fence(),
+                call.start(["kv", "swa"]),
+                call.locations(PoolName.KV),
+                call.locations(PoolName.SWA),
+                call.metadata(PoolName.KV, [0], 0),
+                call.metadata(PoolName.SWA, [1], 0),
+                call.end(["kv", "swa"]),
+            ],
+        )
+
+    def test_range_reads_report_dfs_io_timeout(self):
+        transfers = [
+            [PoolTransfer(name=PoolName.KV, keys=["a", "b"], host_indices=[0, 1])]
+        ]
+        for page_wise in (False, True):
+            with self.subTest(page_wise=page_wise):
+                store = Mock()
+                store.batch_get_session_end.return_value = 0
+                store.all_get_sessions_memory.return_value = False
+                store.batch_get_session_start.return_value = [0, 0]
+                store.batch_get_into_multi_buffer_ranges.return_value = [
+                    DFS_BATCH_GET_TIMEOUT
+                ] * 2
+                linker = self._legacy_load_linker(store)
+                linker.enable_page_wise_load = page_wise
+                linker.page_wise_load_threshold = 1
+                linker.pools[PoolName.KV].get_prepared_layer_range_meta = Mock(
+                    return_value=([[100], [108]], [[8], [8]], [[0], [0]])
+                )
+
+                with self.assertLogs(
+                    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+                    level="ERROR",
+                ):
+                    self.assertFalse(linker.load_layer_wise(0, transfers))
+
+                linker.storage._report_dfs_operation_timeout.assert_called_once_with(
+                    "read", DFS_BATCH_GET_TIMEOUT
+                )
+                linker.layer_done_counter.fail.assert_called_once()
+                linker.layer_done_counter.complete.assert_not_called()
+                store.batch_get_session_end.assert_called_once_with(["a", "b"])
+
+    def test_compact_read_checks_every_pool_before_completing_a_layer(self):
+        transfers = [
+            [
+                PoolTransfer(name=PoolName.KV, keys=["kv"], host_indices=[0]),
+                PoolTransfer(name=PoolName.SWA, keys=["swa"], host_indices=[1]),
+            ]
+        ]
+        cases = (
+            (
+                [[DFS_BATCH_GET_ADMISSION_TIMEOUT], [DFS_BATCH_GET_ADMISSION_TIMEOUT]],
+                False,
+            ),
+            ([[DFS_BATCH_GET_ADMISSION_TIMEOUT], [DFS_BATCH_GET_TIMEOUT]], True),
+        )
+        for results, report_timeout in cases:
+            with self.subTest(results=results):
+                store = Mock()
+                store.batch_get_session_end.return_value = 0
+                store.all_get_sessions_memory.return_value = False
+                store.batch_get_session_start.return_value = [0, 0]
+                store.batch_get_into_layouts.return_value = results
+                linker = self._legacy_load_linker(store)
+                linker.read_layout_enabled = True
+                for name, size in ((PoolName.KV, 8), (PoolName.SWA, 4)):
+                    pool = linker.pools[name]
+                    pool.get_layer_range_components = Mock(
+                        return_value=[(100, 8, size, 0)]
+                    )
+                    pool.packed = True
+                store_module = types.ModuleType("mooncake.store")
+                store_module.ReadComponent = types.SimpleNamespace
+                store_module.ReadLayout = types.SimpleNamespace
+                store_module.ReadKeyMapping = types.SimpleNamespace(PER_ROW="packed")
+                with patch.dict(sys.modules, {"mooncake.store": store_module}):
+                    linker._initialize_read_layout()
+
+                with self.assertLogs(
+                    "sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker",
+                    level="ERROR",
+                ):
+                    self.assertFalse(linker.load_layer_wise(0, transfers))
+
+                layouts = store.batch_get_into_layouts.call_args.args[0]
+                self.assertEqual([layout.keys for layout in layouts], [["kv"], ["swa"]])
+                report = linker.storage._report_dfs_operation_timeout
+                if report_timeout:
+                    report.assert_called_once_with("read", DFS_BATCH_GET_TIMEOUT)
+                else:
+                    report.assert_not_called()
+                linker.layer_done_counter.fail.assert_called_once()
+                linker.layer_done_counter.complete.assert_not_called()
+                store.batch_get_session_end.assert_called_once_with(["kv", "swa"])
+
+    def test_layer_ranges_preserve_layout_and_row_order(self):
+        buffers = [torch.zeros((6, width), dtype=torch.uint8) for width in (3, 5)]
+        for packed in (True, False):
+            pool = DevicePoolEntry(
+                name=PoolName.KV,
+                indices_from_pool=PoolName.KV,
+                device_pool=None,
+                components=[[buffer] for buffer in buffers],
+                layer_mapping={0: 0},
+                page_size=1,
+                rows_are_pages=True,
+                packed=packed,
+            )
+            for rows in ([4, 0, 4], []):
+                ptrs = [[buffer[row].data_ptr() for buffer in buffers] for row in rows]
+                offsets = [0, 3 if packed else 0]
+                expected = (ptrs, [[3, 5]] * len(rows), [offsets] * len(rows))
+                if not packed:
+                    expected = tuple(
+                        [[value] for row in part for value in row] for part in expected
+                    )
+                for locations in (rows, np.asarray(rows, dtype=np.int64)):
+                    with self.subTest(packed=packed, rows=rows, kind=type(locations)):
+                        self.assertEqual(
+                            pool.get_prepared_layer_range_meta(locations, 0), expected
+                        )
 
 
 if __name__ == "__main__":

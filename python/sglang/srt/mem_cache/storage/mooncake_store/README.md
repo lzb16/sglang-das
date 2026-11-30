@@ -1,8 +1,8 @@
 # Mooncake as L3 KV Cache
 
-For grouped layer-wise reads with ReadLayout or ordinary range reads, use
-`SGLANG_MOONCAKE_READ_PLAN=0`. Pass the following option to the Prefill SGLang
-server, merging the two keys into the existing Mooncake backend JSON if present.
+For grouped layer-wise reads with ReadLayout or ordinary range reads, pass the
+following option to the Prefill SGLang server, merging the two keys into the
+existing Mooncake backend JSON if present.
 
 ```bash
 --hicache-storage-backend-extra-config '{"linker_load_layer_group":4,"linker_load_threads":4}'

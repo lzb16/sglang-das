@@ -259,18 +259,18 @@ class TestPackageCompatibility(unittest.TestCase):
         store = L4Store()
         store.get_capabilities = lambda: {"features": {"read_layout": True}}
         for missing in exports:
-            with self.subTest(missing=missing), patch.dict(
-                "sys.modules",
-                {
-                    "mooncake.store": SimpleNamespace(
-                        **{k: v for k, v in exports.items() if k != missing}
-                    )
-                },
+            with (
+                self.subTest(missing=missing),
+                patch.dict(
+                    "sys.modules",
+                    {
+                        "mooncake.store": SimpleNamespace(
+                            **{k: v for k, v in exports.items() if k != missing}
+                        )
+                    },
+                ),
             ):
                 self.assertFalse(compat.supports_feature(store, "read_layout"))
-                self.assertEqual(
-                    compat.resolve_read_plan_options(store, True, False), (True, False)
-                )
         with patch.dict("sys.modules", {"mooncake.store": SimpleNamespace(**exports)}):
             self.assertTrue(compat.supports_feature(store, "read_layout"))
 
