@@ -273,7 +273,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 and hasattr(kvcache, "index_k_with_scale_buffer")
                 and self.pool_group.is_mla_backend
                 # Agree on unsupported combinations before starting any I/O.
-                and not self.read_layout_enabled
                 and all(
                     entry.name in (PoolName.KV, PoolName.INDEXER)
                     and entry.indices_from_pool == PoolName.KV
@@ -308,8 +307,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             raise ValueError(
                 "direct_storage_page_size / SGLANG_HICACHE_DIRECT_STORAGE_PAGE_SIZE "
                 "must agree across CP/TP ranks; 128 or 256 "
-                "requires GPU page_size=64, DSA FULL-only packed pools and PP1, "
-                "with ReadLayout disabled."
+                "requires GPU page_size=64, DSA FULL-only packed pools and PP1."
             )
         # FULL feeds both KV and indexer with ALL_PAGES. Use the model-wide
         # component set so every CP/TP rank chooses the same collective shape.
@@ -483,9 +481,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
         self.stats = {"lookup": 0, "load": 0, "offload": 0}
-        if (
-            self.load_layer_group > 1 or self.load_threads > 1
-        ) and not self.grouped_storage:
+        if (self.load_layer_group > 1 or self.load_threads > 1) and (
+            not self.grouped_storage or self.read_layout_enabled
+        ):
             self.load_io_executor = ThreadPoolExecutor(
                 self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
             )
@@ -676,9 +674,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if self.read_layout_enabled is False:
             return
         requested = self.read_layout_enabled is True
-        self.read_layout_enabled = not getattr(
-            self, "grouped_storage", False
-        ) and supports_feature(self.storage.store, "read_layout")
+        self.read_layout_enabled = supports_feature(self.storage.store, "read_layout")
         if not self.read_layout_enabled:
             if requested:
                 raise RuntimeError(
@@ -2309,28 +2305,31 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     started.append(opened)
                 if len(results) != len(keys) or len(opened) != len(keys):
                     raise RuntimeError("Mooncake grouped GET session start failed.")
-            for layer in range(self.num_layers):
-                for name, (keys, groups) in prepared.items():
-                    meta = self.pools[name].get_grouped_layer_range_meta(
-                        groups, layer, self.storage_page_size // self.page_size
-                    )
-                    if meta is None:
-                        continue
-                    ptrs, sizes, offsets = meta
-                    maybe_fail(name, f"layer={layer}")
-                    results = self.storage.store.batch_get_into_multi_buffer_ranges(
-                        keys, ptrs, sizes, offsets
-                    )
-                    if (
-                        results is None
-                        or isinstance(results, int)
-                        or list(results) != [sum(s) for s in sizes]
-                    ):
-                        self._report_range_read_timeout(results)
-                        raise RuntimeError(
-                            f"Mooncake grouped range GET failed: {name}, {layer}."
+            if getattr(self, "read_layout_enabled", False):
+                self._load_grouped_read_layout(counter_index, prepared, maybe_fail)
+            else:
+                for layer in range(self.num_layers):
+                    for name, (keys, groups) in prepared.items():
+                        meta = self.pools[name].get_grouped_layer_range_meta(
+                            groups, layer, self.storage_page_size // self.page_size
                         )
-                self.layer_done_counter.complete(counter_index, layer)
+                        if meta is None:
+                            continue
+                        ptrs, sizes, offsets = meta
+                        maybe_fail(name, f"layer={layer}")
+                        results = self.storage.store.batch_get_into_multi_buffer_ranges(
+                            keys, ptrs, sizes, offsets
+                        )
+                        if (
+                            results is None
+                            or isinstance(results, int)
+                            or list(results) != [sum(s) for s in sizes]
+                        ):
+                            self._report_range_read_timeout(results)
+                            raise RuntimeError(
+                                f"Mooncake grouped range GET failed: {name}, {layer}."
+                            )
+                    self.layer_done_counter.complete(counter_index, layer)
             success = True
         except BaseException as error:
             self.layer_done_counter.fail(counter_index, error)
@@ -2347,6 +2346,130 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     success = False
         emit(self, "load_finished", success=success, grouped=True)
         return success
+
+    def _build_grouped_read_layouts(self, prepared, layers, maybe_fail):
+        """Restore grouped subpages with native strided layouts.
+
+        A ReadLayout component has one source offset for every row. Grouped
+        objects can request different halves of the same object, so split the
+        rows by half while preserving duplicate keys and destination rows.
+        """
+        component_type = self._read_layout_types[0]
+        layouts = []
+        expected = []
+        for name, (keys, groups) in prepared.items():
+            pool = self.pools[name]
+            items = [
+                item
+                for layer in layers
+                for item in pool.get_layer_range_components(layer) or ()
+            ]
+            if not items:
+                continue
+            page_bytes = sum(
+                size for component in pool.buffer_meta for _, _, size in component
+            )
+            by_half: dict[int, list[tuple[str, int]]] = {}
+            for key, group in zip(keys, groups, strict=True):
+                for row, half in group:
+                    if not 0 <= half < self.storage_page_size // self.page_size:
+                        raise ValueError("Invalid storage page offset.")
+                    by_half.setdefault(half, []).append((key, row))
+            maybe_fail(name, f"layers={layers.start}..{layers.stop - 1}")
+            for half, entries in by_half.items():
+                components = [
+                    component_type(
+                        destination_base=base,
+                        destination_stride=stride,
+                        byte_count=size,
+                        source_offset=offset + half * page_bytes,
+                    )
+                    for base, stride, size, offset in items
+                ]
+                layout, result = self._make_read_layout(
+                    name,
+                    [key for key, _ in entries],
+                    [row for _, row in entries],
+                    components,
+                    [size for _, _, size, _ in items],
+                )
+                layouts.append(layout)
+                expected.append(result)
+        return layouts, expected
+
+    def _load_grouped_read_layout(self, counter_index, prepared, maybe_fail) -> None:
+        session_keys = list(
+            dict.fromkeys(key for keys, _ in prepared.values() for key in keys)
+        )
+        page_wise = self.enable_page_wise_load
+        all_memory = getattr(self.storage.store, "all_get_sessions_memory", None)
+        if page_wise and callable(all_memory):
+            try:
+                page_wise = not all_memory(session_keys)
+            except Exception:
+                logger.warning(
+                    "Mooncake session source inspection failed; treating sources as unknown",
+                    exc_info=True,
+                )
+        if page_wise:
+            layouts, expected = self._build_grouped_read_layouts(
+                prepared, range(self.num_layers), maybe_fail
+            )
+            self._read_layouts(layouts, expected, "complete_page")
+            for layer in range(self.num_layers):
+                self.layer_done_counter.complete(counter_index, layer)
+            return
+
+        executor = self.load_io_executor
+        layer_groups = [
+            range(start, min(start + self.load_layer_group, self.num_layers))
+            for start in range(0, self.num_layers, self.load_layer_group)
+        ]
+        futures = []
+        try:
+            for layers in layer_groups:
+                group_futures = []
+                futures.append(group_futures)
+                layouts, expected = self._build_grouped_read_layouts(
+                    prepared, layers, maybe_fail
+                )
+                if executor is None:
+                    self._read_layouts(
+                        layouts, expected, f"layers={layers.start}..{layers.stop - 1}"
+                    )
+                    for layer in layers:
+                        self.layer_done_counter.complete(counter_index, layer)
+                    continue
+                for layout, (name, _, _, sizes) in zip(layouts, expected):
+                    step = max(1, -(-len(layout.rows) // self.load_threads))
+                    for start in range(0, len(layout.rows), step):
+                        shard, result = self._make_read_layout(
+                            name,
+                            layout.keys[start : start + step],
+                            layout.rows[start : start + step],
+                            layout.components,
+                            sizes,
+                        )
+                        group_futures.append(
+                            executor.submit(
+                                self._read_layouts,
+                                [shard],
+                                [result],
+                                f"layers={layers.start}..{layers.stop - 1}",
+                            )
+                        )
+            if executor is not None:
+                for layers, group_futures in zip(layer_groups, futures):
+                    for future in group_futures:
+                        future.result()
+                    for layer in layers:
+                        self.layer_done_counter.complete(counter_index, layer)
+        except BaseException:
+            pending = [future for group in futures for future in group]
+            for future in pending:
+                future.cancel()
+            wait(pending)
+            raise
 
     def num_completed_offloads(self) -> int:
         return self.offload_results.qsize()

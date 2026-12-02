@@ -529,7 +529,7 @@ Both its callable method and public `ReadComponent`, `ReadKeyMapping`, and
 range reads even if its capability declaration advertises ReadLayout.
 
 Set `SGLANG_MOONCAKE_READ_LAYOUT=0` to use Range or `=1` to require ReadLayout.
-Explicit ReadLayout requires native support and excludes grouped 128/256-token storage objects.
+Explicit ReadLayout requires native support, including for grouped 128/256-token storage objects.
 
 SGLang owns session preparation and range-read scheduling. With page-wise loading
 enabled, active sessions selecting only MEMORY replicas load layer by layer;
@@ -540,23 +540,25 @@ Prepared/prefetched sessions are reused without another start; request reference
 keep shared keys alive until the last holder releases them. Each read entry keeps
 its own destination and source offset, including repeated keys.
 
-### Grouped storage with waiting-queue prefetch
+### Grouped storage with ReadLayout, session range reads and waiting-queue prefetch
 
 With GPU `page_size=64`, DSA FULL-only packed pools and PP1, set
 `direct_storage_page_size` to `128` or `256` in
 `--hicache-storage-backend-extra-config` to retain grouped storage objects.
-These objects support `--mooncake-enable-waiting-queue-dfs-prefetch` with the
-grouped Range reader.
+The grouped ReadLayout and Range readers support waiting-queue DFS prefetch and borrow the
+prepared object sessions. Reads restore only the required GPU subpages at their
+original object offsets. Shared sessions remain alive until the last request
+releases them. Prefetch reads the complete object into the host arena, so partial
+restores can prefetch more bytes than they copy to the GPU.
 
-Prefetch reads each complete storage object into the host arena. The grouped
-reader borrows the prepared object sessions and restores only the required GPU
-subpages using their original object offsets. Shared sessions remain alive
-until their last request finishes or cancels. A partial restore can therefore
-prefetch more bytes than it ultimately copies to the GPU.
-
-Waiting-queue prefetch still requires FCFS scheduling, a supported serving
-mode, and a Mooncake package with the prefetch APIs and an available arena.
-Keep explicit ReadLayout (`SGLANG_MOONCAKE_READ_LAYOUT=1`) disabled with grouped storage.
+Waiting-queue prefetch still requires FCFS scheduling, a supported serving mode,
+and a Mooncake package with the prefetch APIs and an available arena.
+ReadLayout is selected automatically when the package supports it, or explicitly
+with `SGLANG_MOONCAKE_READ_LAYOUT=1`; `=0` retains the Range reader. Grouped
+layouts preserve each subpage's object offset and every GPU destination. The
+ReadLayout path also supports layer groups, parallel reads and page-wise loading;
+as with ordinary pages, all-MEMORY sessions remain layer-wise. ReadPlan has been
+removed from this branch; its former environment flags do not enable it.
 
 An older SGLang caller can keep its existing setup, batch-put, session, and range
 calls with the L4 wheel. It uses the L4 implementation behind those interfaces;

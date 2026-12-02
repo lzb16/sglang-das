@@ -35,7 +35,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 
-def _worker(rank, world, rendezvous, out, storage_size):
+def _worker(rank, world, rendezvous, out, storage_size, read_layout):
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo",
@@ -104,6 +104,14 @@ def _worker(rank, world, rendezvous, out, storage_size):
 
         pages = storage_size // 64
         linker = make_linker(storage_page_size=storage_size)
+        if read_layout:
+            from test_mooncake_grouped_read_layout import (
+                LayoutMemoryStore,
+                configure_layout,
+            )
+
+            linker.storage.store = LayoutMemoryStore()
+            configure_layout(linker)
         linker._load_revalidation_groups = (dist.group.WORLD,)
         linker.gc_frozen = True
         linker.completed_loads = Queue()
@@ -275,12 +283,17 @@ def _worker(rank, world, rendezvous, out, storage_size):
 
 
 @pytest.mark.parametrize("storage_size", [128, 256])
-def test_storage_groups_cp8_faults(monkeypatch, storage_size):
+@pytest.mark.parametrize("read_layout", [False, True])
+def test_storage_groups_cp8_faults(monkeypatch, storage_size, read_layout):
+    if read_layout:
+        native = pytest.importorskip("mooncake.store")
+        if not hasattr(native, "ReadLayout"):
+            pytest.skip("Mooncake wheel does not export ReadLayout")
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo")
     with tempfile.TemporaryDirectory(prefix="l3-grouped-cp8-") as folder:
         mp.start_processes(
             _worker,
-            args=(8, folder + "/rendezvous", folder, storage_size),
+            args=(8, folder + "/rendezvous", folder, storage_size, read_layout),
             nprocs=8,
             join=True,
             start_method="fork",
