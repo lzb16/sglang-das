@@ -2956,14 +2956,9 @@ class ServerArgs:
     ] = 2
     disable_mooncake_dfs_mount_check: A[
         bool,
-        "Disable POSIX Mooncake DFS mount inspection (enabled by default for the posix adapter).",
+        "Disable POSIX Mooncake DFS mount inspection (enabled by default for Mooncake POSIX storage outside Ray).",
         NS("memory"),
     ] = False
-    mooncake_dfs_mount_check_endpoint: A[
-        Optional[str],
-        Arg(no_cli=True, resolvable=True),
-        NS("memory"),
-    ] = None
     mooncake_dfs_health_probe_interval_s: A[
         Optional[int],
         "Interval in seconds between Mooncake DFS read/write health probes.",

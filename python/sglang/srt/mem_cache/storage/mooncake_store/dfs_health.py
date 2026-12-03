@@ -77,11 +77,15 @@ def inject_dfs_health_config(
     resolved_extra_config[DFS_HEALTH_CONFIG_KEY] = resolve_dfs_health_config(
         resolved_extra_config.get(DFS_HEALTH_CONFIG_KEY), server_args=server_args
     )
+    from sglang.srt.mem_cache.storage.mooncake_store.dfs_mount_health import (
+        inherited_mount_endpoint,
+        mount_check_disabled,
+    )
+
+    disabled = mount_check_disabled(server_args)
     resolved_extra_config["_mooncake_dfs_mount_check"] = {
-        "disabled": bool(
-            getattr(server_args, "disable_mooncake_dfs_mount_check", False)
-        ),
-        "endpoint": getattr(server_args, "mooncake_dfs_mount_check_endpoint", None),
+        "disabled": disabled,
+        "endpoint": None if disabled else inherited_mount_endpoint(),
     }
     return resolved_extra_config
 
@@ -152,6 +156,8 @@ class MooncakeDfsHealthManager:
         self._mount_present = not self._mount_enabled
         self._mount_blocked = self._mount_enabled
         self._mount_epoch = 0
+        self._mount_ipc_available = True
+        self._mount_ipc_epoch = 0
         self._mount_subscriber = None
         self._lifecycle_lock = threading.Lock()
         if self._mount_enabled:
@@ -164,7 +170,11 @@ class MooncakeDfsHealthManager:
                     "POSIX DFS mount inspection requires a global service endpoint"
                 )
             self._mount_subscriber = MountHealthSubscriber(
-                mount_endpoint, mount_root, config, self._on_mount_state
+                mount_endpoint,
+                mount_root,
+                config,
+                self._on_mount_state,
+                self._on_mount_ipc_state,
             )
 
         for method in (
@@ -222,7 +232,13 @@ class MooncakeDfsHealthManager:
         reopen reads while the filesystem is still not writable.
         """
         with self._lock:
-            allow_write = self._mount_present and self._write_state == AVAILABLE
+            if self._stop.is_set():
+                return False, False
+            allow_write = (
+                self._mount_present
+                and self._mount_ipc_available
+                and self._write_state == AVAILABLE
+            )
             return (
                 self._read_state == AVAILABLE and allow_write,
                 allow_write,
@@ -236,9 +252,17 @@ class MooncakeDfsHealthManager:
             old_policy = self._effective_policy
             while True:
                 with self._lock:
-                    generation = self._generation
-                    write_ok = not self._mount_enabled or (
-                        self._mount_present and self._write_state == AVAILABLE
+                    generation = (self._generation, self._mount_ipc_epoch)
+                    write_ok = (
+                        not self._stop.is_set()
+                        and self._mount_ipc_available
+                        and (
+                            not self._mount_enabled
+                            or (
+                                self._mount_present
+                                and self._write_state == AVAILABLE
+                            )
+                        )
                     )
                     read_ok = not self._mount_enabled or self._read_state == AVAILABLE
                     policy = (
@@ -249,7 +273,7 @@ class MooncakeDfsHealthManager:
                     self._apply_policy(*policy)
                     self._effective_policy = policy
                 with self._lock:
-                    if generation == self._generation:
+                    if generation == (self._generation, self._mount_ipc_epoch):
                         break
             if old_policy == policy:
                 return
@@ -508,6 +532,23 @@ class MooncakeDfsHealthManager:
                 "Mooncake set_dfs_access_policy failed: "
                 f"read={allow_read}, write={allow_write}, error={rc}"
             )
+
+    def _on_mount_ipc_state(self, available: bool) -> None:
+        # IPC availability is independent of mount/native-I/O evidence. Its
+        # own epoch also fences a policy call racing an IPC transition.
+        with self._lock:
+            if self._stop.is_set():
+                return
+            old = self._mount_ipc_available
+            self._mount_ipc_available = available
+            if old != available:
+                self._mount_ipc_epoch += 1
+        if old != available:
+            logger.warning("DFS mount IPC availability changed: %s -> %s", old, available)
+        if not available:
+            self.apply_effective_policy(False, False)
+        elif old != available and not self._defer_policy_application:
+            self.apply_effective_policy(*self.local_policy())
 
     def _on_mount_state(self, present: bool) -> None:
         with self._lock:
