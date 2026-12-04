@@ -1,16 +1,17 @@
 """POSIX DFS mount inspection and one launcher-owned service per node.
 
-Only the service reads procfs. Subscribers exchange control/state messages over
-an authenticated loopback socket; they never inspect the filesystem themselves.
+Only the service invokes Mooncake mount inspection. Subscribers exchange
+control/state messages over an authenticated loopback socket; they never inspect
+the filesystem themselves.
 No mount/proc records survive an inspection round.
 """
 
 import atexit
+import importlib
 import json
 import logging
 import os
 import posixpath
-import re
 import secrets
 import socket
 import threading
@@ -23,9 +24,6 @@ logger = logging.getLogger(__name__)
 PRESENT = "PRESENT"
 MISSING = "MISSING"
 ERROR = "ERROR"
-_FILESYSTEMS = {"parastor", "storage", "kingstorage", "hdcfs", "storage_uni"}
-_EXCLUDED = {"dcache", "icache", "param", "pgcache"}
-_ESCAPE = re.compile(r"\\([0-7]{3})")
 _MAX_MESSAGE = 65536
 _MOUNT_ENDPOINT_ENV = "_SGLANG_MOONCAKE_DFS_MOUNT_ENDPOINT"
 _launch_environment_lock = threading.RLock()
@@ -88,84 +86,27 @@ class MountCheckResult:
     reason: str
 
 
-def check_mount_once(
-    directories: tuple[str, ...],
-    mounts_path: str = "/proc/mounts",
-    storage_path: str = "/proc/storage",
-) -> MountCheckResult:
-    """Inspect fresh inputs, accepting any matching ancestor target mount."""
+def check_mount_once(root: str) -> MountCheckResult:
+    """Delegate mount rules to Mooncake; older native packages fail open."""
     try:
-        candidates = set()
-        with open(mounts_path, encoding="utf-8") as mounts:
-            for line in mounts:
-                fields = line.split()
-                if len(fields) < 6:
-                    raise ValueError("Malformed mount record")
-                source, point, fs_type = (
-                    _ESCAPE.sub(lambda m: chr(int(m[1], 8)), f) for f in fields[:3]
-                )
-                if point in directories and fs_type in _FILESYSTEMS:
-                    candidates.add((source, point, fs_type))
-        if not candidates:
-            return MountCheckResult(MISSING, "No target ancestor mount in mount table")
-        sources = {candidate[0] for candidate in candidates}
-        enumeration_failed = False
-        try:
-            numbers = list(os.scandir(storage_path))
-        except FileNotFoundError:
-            return MountCheckResult(MISSING, "proc storage directory is missing")
-        for number in numbers:
-            if not re.fullmatch(r"[0-9]+", number.name):
-                continue
-            try:
-                if not number.is_dir(follow_symlinks=False):
-                    continue
-                with os.scandir(number.path) as entries:
-                    children = list(entries)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                enumeration_failed = True
-                logger.debug(
-                    "DFS mount proc enumeration skipped: %s: %s", number.path, exc
-                )
-                continue
-            for child in children:
-                if child.name in _EXCLUDED:
-                    continue
-                try:
-                    if not child.is_dir(follow_symlinks=False):
-                        continue
-                    sysname_path = os.path.join(child.path, "sysname")
-                    with open(sysname_path, encoding="utf-8") as stream:
-                        sysname = stream.read().strip()
-                    if not sysname:
-                        logger.debug(
-                            "DFS mount sysname skipped: %s: empty content", sysname_path
-                        )
-                        continue
-                except (OSError, UnicodeError) as exc:
-                    logger.debug("DFS mount sysname skipped: %s: %s", child.path, exc)
-                    continue
-                source = sysname + "_" + child.name
-                if source in sources:
-                    point, fs_type = next(
-                        (p, f) for s, p, f in candidates if s == source
-                    )
-                    return MountCheckResult(
-                        PRESENT,
-                        f"mount={point} type={fs_type} source={source} proc={child.path}",
-                    )
-        if enumeration_failed:
-            return MountCheckResult(
-                ERROR, "Unable to enumerate all proc storage directories"
-            )
+        native = importlib.import_module("mooncake.store")
+        check = getattr(native, "check_dfs_mount", None)
+    except (ImportError, AttributeError):
+        check = None
+    except Exception as exc:
+        return MountCheckResult(ERROR, f"Cannot load Mooncake mount interface: {exc}")
+    if not callable(check):
         return MountCheckResult(
-            MISSING, "No matching proc source evidence (unreadable sysname skipped)"
+            PRESENT, "Mooncake has no check_dfs_mount interface; skipping inspection"
         )
+    try:
+        status, reason = check(root)
+        if status not in (PRESENT, MISSING, ERROR):
+            raise ValueError(f"Unknown Mooncake mount status: {status!r}")
+        return MountCheckResult(status, reason)
     except Exception as exc:
         return MountCheckResult(
-            ERROR, f"Mount inspection failed: {type(exc).__name__}: {exc}"
+            ERROR, f"Mooncake mount inspection failed: {type(exc).__name__}: {exc}"
         )
 
 
@@ -199,9 +140,7 @@ def _receive(stream: socket.socket, deadline: float | None = None) -> dict:
     return json.loads(data.split(b"\n", 1)[0])
 
 
-def _send(
-    stream: socket.socket, message: dict, deadline: float | None = None
-) -> None:
+def _send(stream: socket.socket, message: dict, deadline: float | None = None) -> None:
     if deadline is not None:
         _set_deadline(stream, deadline)
     stream.sendall(json.dumps(message).encode() + b"\n")
@@ -279,7 +218,7 @@ class MountHealthService:
 
     def _inspect(self) -> None:
         try:
-            result = check_mount_once(self._directories)
+            result = check_mount_once(self._root)
         except Exception as exc:
             result = MountCheckResult(ERROR, f"Unexpected inspection failure: {exc}")
         self._record_result(result)
@@ -361,7 +300,9 @@ def start_mount_service(server_args):
         getattr(server_args, "hicache_storage_backend", None) == "mooncake"
         and (
             getattr(server_args, "enable_hierarchical_cache", False)
-            or getattr(server_args, "disaggregation_decode_enable_offload_kvcache", False)
+            or getattr(
+                server_args, "disaggregation_decode_enable_offload_kvcache", False
+            )
         )
     ) or (
         getattr(server_args, "enable_unified_cache_external_linker", False)

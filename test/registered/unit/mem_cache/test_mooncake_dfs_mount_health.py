@@ -1,4 +1,4 @@
-"""CPU tests with synthetic procfs, including real cross-process subscription."""
+"""CPU tests for the native mount adapter and cross-process subscription."""
 
 import argparse
 import ast
@@ -6,12 +6,11 @@ import importlib.util
 import multiprocessing
 import os
 import sys
-import tempfile
 import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 _ROOT = Path(__file__).parents[4]
 _STORE = _ROOT / "python/sglang/srt/mem_cache/storage/mooncake_store"
@@ -78,117 +77,93 @@ def _rank_fetch_inherited(expected_endpoint, ready, queue):
 
 
 class MountInspectionTest(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.mounts = self.root / "mounts"
-        self.proc = self.root / "storage"
-        self.proc.mkdir()
-        self.mounts.write_text("highP_paraCache01 /dfs storage rw 0 0\n")
-        self.storage("123", "paraCache01", "highP\n")
-
-    def storage(self, number, name, content):
-        directory = self.proc / number / name
-        directory.mkdir(parents=True, exist_ok=True)
-        if content is not None:
-            (directory / "sysname").write_text(content)
-        return directory
-
-    def inspect(self, root="/dfs/path"):
-        return mount.check_mount_once(
-            mount.split_dfs_path(root), str(self.mounts), str(self.proc)
-        )
-
     def test_normalizes_and_splits_without_filesystem_access(self):
         self.assertEqual(
             mount.split_dfs_path("//dir1//dir2/dir3/"),
             ("/dir1", "/dir1/dir2", "/dir1/dir2/dir3"),
         )
-        with self.assertRaises(ValueError):
-            mount.split_dfs_path("")
-        with self.assertRaises(ValueError):
-            mount.split_dfs_path("relative/path")
+        for root in ("", "relative/path"):
+            with self.assertRaises(ValueError):
+                mount.split_dfs_path(root)
 
-    def test_each_ancestor_and_all_supported_types(self):
-        for point in ("/dfs", "/dfs/path", "/dfs/path/child"):
-            for fs_type in (
-                "parastor",
-                "storage",
-                "kingstorage",
-                "hdcfs",
-                "storage_uni",
+    def test_delegates_all_native_results_with_only_dfs_root(self):
+        for status in (mount.PRESENT, mount.MISSING, mount.ERROR):
+            with self.subTest(status=status):
+                native = SimpleNamespace(
+                    check_dfs_mount=Mock(return_value=(status, "native diagnostic"))
+                )
+                with patch.object(
+                    mount.importlib, "import_module", return_value=native
+                ):
+                    result = mount.check_mount_once("/mnt/dir1/dir2/dir3")
+                self.assertEqual(
+                    result, mount.MountCheckResult(status, "native diagnostic")
+                )
+                native.check_dfs_mount.assert_called_once_with(
+                    "/mnt/dir1/dir2/dir3"
+                )
+
+    def test_root_directory_is_forwarded(self):
+        native = SimpleNamespace(
+            check_dfs_mount=Mock(return_value=(mount.PRESENT, "root"))
+        )
+        with patch.object(mount.importlib, "import_module", return_value=native):
+            self.assertEqual(mount.check_mount_once("/").status, mount.PRESENT)
+        self.assertEqual(native.check_dfs_mount.call_args.args[0], "/")
+
+    def test_old_or_absent_package_is_success_without_reading_proc(self):
+        for native in (SimpleNamespace(), SimpleNamespace(check_dfs_mount=None)):
+            with patch.object(mount.importlib, "import_module", return_value=native):
+                self.assertEqual(
+                    mount.check_mount_once("/dfs").status, mount.PRESENT
+                )
+        for error in (ImportError("old wheel"), AttributeError("missing symbol")):
+            with patch.object(mount.importlib, "import_module", side_effect=error):
+                self.assertEqual(
+                    mount.check_mount_once("/dfs").status, mount.PRESENT
+                )
+
+    def test_native_errors_and_invalid_results_do_not_escape(self):
+        for response in (RuntimeError("native failure"), ("INVALID", "bad"), None):
+            check = Mock()
+            if isinstance(response, Exception):
+                check.side_effect = response
+            else:
+                check.return_value = response
+            with patch.object(
+                mount.importlib,
+                "import_module",
+                return_value=SimpleNamespace(check_dfs_mount=check),
             ):
-                with self.subTest(point=point, fs_type=fs_type):
-                    self.mounts.write_text(
-                        f"highP_paraCache01 {point} {fs_type} rw 0 0\n"
-                    )
-                    self.assertEqual(
-                        self.inspect("/dfs/path/child").status, mount.PRESENT
-                    )
+                self.assertEqual(mount.check_mount_once("/dfs").status, mount.ERROR)
 
-    def test_local_child_does_not_hide_parent(self):
-        self.mounts.write_text(
-            "highP_paraCache01 /dfs storage rw 0 0\n/dev/local /dfs/path ext4 rw 0 0\n"
+    def test_service_forwards_full_dfs_root_to_native(self):
+        service = mount.MountHealthService()
+        self.addCleanup(service.close)
+        native = SimpleNamespace(
+            check_dfs_mount=Mock(return_value=(mount.PRESENT, "ancestor mounted"))
         )
-        self.assertEqual(self.inspect().status, mount.PRESENT)
+        with patch.object(mount.importlib, "import_module", return_value=native):
+            service.start()
+            subscriber = mount.MountHealthSubscriber(
+                service.endpoint, "/mnt/dir1/dir2/dir3", CONFIG, lambda _: None
+            )
+            self.assertTrue(subscriber._fetch())
+        native.check_dfs_mount.assert_called_once_with("/mnt/dir1/dir2/dir3")
 
-    def test_similar_prefix_and_system_root_are_not_evidence(self):
-        for point in ("/df", "/dfs/path2", "/"):
-            self.mounts.write_text(f"highP_paraCache01 {point} storage rw 0 0\n")
-            self.assertEqual(self.inspect().status, mount.MISSING)
-
-    def test_escaped_fields_and_duplicate_mount_records(self):
-        record = "highP_paraCache01 /dfs\\040path storage rw 0 0\n"
-        self.mounts.write_text(
-            record + record + "/dev/local /dfs\\040path ext4 rw 0 0\n"
-        )
-        self.assertEqual(self.inspect("/dfs path/child").status, mount.PRESENT)
-
-    def test_source_replaced_between_rounds_is_accepted(self):
-        self.assertEqual(self.inspect().status, mount.PRESENT)
-        self.mounts.write_text("new_system_new_cache /dfs hdcfs rw 0 0\n")
-        self.storage("999", "new_cache", "new_system\n")
-        self.assertEqual(self.inspect().status, mount.PRESENT)
-
-    def test_missing_or_unreadable_sysname_is_skipped_and_logged(self):
-        (self.proc / "123/paraCache01/sysname").unlink()
-        with self.assertLogs(mount.logger, level="DEBUG") as logs:
-            self.assertEqual(self.inspect().status, mount.MISSING)
-        self.assertIn("skipped", " ".join(logs.output))
-        (self.proc / "123/paraCache01/sysname").mkdir()
-        with self.assertLogs(mount.logger, level="DEBUG"):
-            self.assertEqual(self.inspect().status, mount.MISSING)
-        self.storage("124", "paraCache01", "highP")
-        self.assertEqual(self.inspect().status, mount.PRESENT)
-
-    def test_excluded_and_nonnumeric_directories_are_ignored(self):
-        self.mounts.write_text("highP_dcache /dfs storage rw 0 0\n")
-        self.storage("123", "dcache", "highP")
-        self.storage("not123", "dcache", "highP")
-        self.assertEqual(self.inspect().status, mount.MISSING)
-
-    def test_missing_mount_or_proc_source_and_case_sensitive_comparison(self):
-        self.mounts.write_text("different_paraCache01 /dfs storage rw 0 0\n")
-        self.assertEqual(self.inspect().status, mount.MISSING)
-        self.mounts.write_text("HighP_paraCache01 /dfs storage rw 0 0\n")
-        self.assertEqual(self.inspect().status, mount.MISSING)
-        self.mounts.write_text("")
-        self.assertEqual(self.inspect().status, mount.MISSING)
-
-    def test_malformed_or_unreadable_mount_table_is_error(self):
-        self.mounts.write_text("malformed\n")
-        self.assertEqual(self.inspect().status, mount.ERROR)
-        self.mounts.unlink()
-        self.assertEqual(self.inspect().status, mount.ERROR)
-
-    def test_no_proc_storage_is_missing(self):
-        self.assertEqual(
-            mount.check_mount_once(
-                ("/dfs",), str(self.mounts), str(self.proc / "absent")
-            ).status,
-            mount.MISSING,
-        )
+    def test_missing_interface_service_thread_keeps_running(self):
+        service = mount.MountHealthService()
+        self.addCleanup(service.close)
+        with patch.object(
+            mount.importlib, "import_module", return_value=SimpleNamespace()
+        ):
+            service.start()
+            subscriber = mount.MountHealthSubscriber(
+                service.endpoint, "/dfs/path", CONFIG, lambda _: None
+            )
+            self.assertTrue(subscriber._fetch())
+            self.assertTrue(subscriber._fetch())
+            self.assertTrue(service._thread.is_alive())
 
 
 class MountRootCompatibilityTest(unittest.TestCase):
@@ -459,7 +434,9 @@ class MountManagerIntegrationTest(unittest.TestCase):
                     True,
                 ]
                 with (
-                    patch.object(mount.time, "monotonic", side_effect=lambda: clock.now),
+                    patch.object(
+                        mount.time, "monotonic", side_effect=lambda: clock.now
+                    ),
                     patch.object(subscriber, "_fetch", side_effect=responses),
                     self.assertLogs(mount.logger, level="WARNING"),
                 ):
@@ -658,7 +635,9 @@ class HealthConfigCompatibilityTest(unittest.TestCase):
             resolved["_mooncake_dfs_mount_check"],
             {"disabled": True, "endpoint": None},
         )
-        self.assertEqual(config, {"_mooncake_dfs_health_config": {"failure_threshold": 7}})
+        self.assertEqual(
+            config, {"_mooncake_dfs_health_config": {"failure_threshold": 7}}
+        )
 
 
 class GlobalServiceTest(unittest.TestCase):
