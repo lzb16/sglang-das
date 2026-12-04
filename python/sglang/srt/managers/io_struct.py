@@ -246,6 +246,8 @@ class GenerateReqInput:
 
     # The modalities of the image data [image, multi-images, video]
     modalities: Optional[List[str]] = None
+    # Request-scoped business identity, never inferred from sampling parameters.
+    business_params: Optional[Dict[str, str]] = None
     # Session info for continual prompting
     session_params: Optional[Dict[str, Any]] = None
 
@@ -392,6 +394,8 @@ class GenerateReqInput:
         self._determine_batch_size()
         if self.session_id is not None and self.session_params is not None:
             raise ValueError("session_id and session_params cannot both be set.")
+        if self.business_params is None:
+            self.business_params = {}
         self._handle_parallel_sampling()
 
         if self.is_single:
@@ -403,6 +407,15 @@ class GenerateReqInput:
 
     def _validate_inputs(self):
         """Validate that the input configuration is valid."""
+        business_params = self.business_params
+        if business_params is not None and (
+            not isinstance(business_params, dict)
+            or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in business_params.items()
+            )
+        ):
+            raise ValueError("business_params must contain only string keys and values")
         if (
             self.text is None and self.input_ids is None and self.input_embeds is None
         ) or (
@@ -889,6 +902,7 @@ class GenerateReqInput:
             return_indexer_topk=self.return_indexer_topk,
             modalities=self.modalities[i] if self.modalities else None,
             session_params=self.session_params,
+            business_params=self.business_params,
             lora_path=self.lora_path[i] if self.lora_path is not None else None,
             lora_id=self.lora_id[i] if self.lora_id is not None else None,
             custom_logit_processor=(
@@ -977,6 +991,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # See GenerateReqInput.routed_experts_start_len.
     routed_experts_start_len: int = 0
     return_indexer_topk: bool = False
+
+    business_params: Dict[str, str] = msgspec.field(default_factory=dict)
 
     # Session info for continual prompting
     session_id: Optional[str] = None

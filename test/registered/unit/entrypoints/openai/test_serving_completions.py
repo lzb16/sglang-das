@@ -83,6 +83,34 @@ class ServingCompletionTestCase(unittest.TestCase):
         self.sc = OpenAIServingCompletion(tm, self.template_manager)
         self.fastapi_request = Mock(spec=Request)
 
+    def test_business_params_are_preserved_across_batch_expansion(self):
+        req = CompletionRequest(
+            model="x",
+            prompt=[[1], [2]],
+            n=2,
+            business_params={"appid": "a"},
+        )
+        internal, _ = self.sc._convert_to_internal_request(req)
+        internal.normalize_batch_and_arguments()
+        self.assertEqual(
+            [internal[i].business_params for i in range(4)],
+            [{"appid": "a"}] * 4,
+        )
+
+    def test_business_params_from_openai_json_round_trip(self):
+        request = CompletionRequest.model_validate(
+            {
+                "model": "x",
+                "prompt": "hello",
+                "business_params": {"appid": "app-123", "tenant": "tenant-a", "priority": "1"},
+            }
+        )
+
+        self.assertEqual(
+            request.business_params,
+            {"appid": "app-123", "tenant": "tenant-a", "priority": "1"},
+        )
+
     # ---------- prompt-handling ----------
     def test_single_token_ids_prompt(self):
         req = CompletionRequest(model="x", prompt=[1, 2, 3, 4], max_tokens=100)

@@ -311,12 +311,45 @@ class ServingChatTestCase(unittest.TestCase):
 
             self.basic_req.return_sampling_mask = True
             self.basic_req.return_meta_info = True
+            self.basic_req.business_params = {"appid": "chat"}
             adapted, processed = self.chat._convert_to_internal_request(self.basic_req)
             self.assertIsInstance(adapted, GenerateReqInput)
             self.assertFalse(adapted.stream)
             self.assertTrue(adapted.return_sampling_mask)
             self.assertEqual(adapted.session_id, "session-1")
+            self.assertEqual(adapted.business_params, {"appid": "chat"})
             self.assertEqual(processed, self.basic_req)
+
+    def test_chat_business_params_require_a_single_map(self):
+        with self.assertRaises(ValueError):
+            ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "Hi"}],
+                business_params=[{"appid": "a"}],
+            )
+
+    def test_chat_business_params_from_openai_json_round_trip(self):
+        """The OpenAI extra_body payload is decoded as a top-level request field."""
+        request = ChatCompletionRequest.model_validate(
+            {
+                "model": "x",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "business_params": {
+                    "appid": "app-123",
+                    "tenant": "tenant-a",
+                    "priority": "1",
+                },
+            }
+        )
+
+        self.assertEqual(
+            request.business_params,
+            {"appid": "app-123", "tenant": "tenant-a", "priority": "1"},
+        )
+        self.assertEqual(
+            request.model_dump()["business_params"],
+            {"appid": "app-123", "tenant": "tenant-a", "priority": "1"},
+        )
 
     def test_chat_applies_pd_header_overrides(self):
         request = ChatCompletionRequest(
