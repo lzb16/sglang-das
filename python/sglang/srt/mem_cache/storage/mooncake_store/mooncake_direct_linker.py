@@ -1648,7 +1648,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         self._load_layer_wise_ranges(counter_index, batches, maybe_fail)
                 success = True
                 logger.info(
-                    "Mooncake direct linker load completed: requests=%d layers=%d pools=%s",
+                    "Mooncake direct linker load completed: mode=%s read_layout=%s requests=%d layers=%d pools=%s",
+                    "page_wise" if page_wise else "layer_wise",
+                    read_layout,
                     len(request_transfers),
                     self.num_layers,
                     {name.value: len(keys) for name, (keys, _) in batches.items()},
