@@ -2,7 +2,7 @@ import logging
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -39,28 +39,89 @@ _HEALTH_CONFIG_SOURCES = {
 DFS_HEALTH_CONFIG_KEY = "_mooncake_dfs_health_config"
 
 
+@dataclass(frozen=True)
+class DfsHealthConfig:
+    probe_interval_s: int
+    failure_threshold: int
+    success_threshold: int
+    probe_timeout_s: int
+
+
 def resolve_dfs_health_config(
-    config: dict[str, int | None] | None = None, server_args: Any = None
-) -> dict[str, int]:
+    config: dict[str, Any] | None = None, server_args: Any = None
+) -> DfsHealthConfig:
     """Resolve DFS health settings consistently for every storage entry point.
 
     Precedence is explicit config, explicit ServerArgs/CLI value, environment,
     then the built-in default. None means that a source did not specify a value.
     """
+    if config is not None and not isinstance(config, dict):
+        raise ValueError("Mooncake DFS health config must be an object")
     config = config or {}
-    resolved: dict[str, int] = {}
+    resolved = {}
     for key, (arg_name, env_name, default) in _HEALTH_CONFIG_SOURCES.items():
         value = config.get(key)
         if value is None and server_args is not None:
             value = getattr(server_args, arg_name, None)
         if value is None:
-            raw = os.environ.get(env_name)
-            value = default if raw is None else int(raw)
-        value = int(value)
+            value = os.environ.get(env_name, default)
+        try:
+            value = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Mooncake DFS health {key} must be an integer") from exc
         if value <= 0:
             raise ValueError(f"Mooncake DFS health {key} must be positive, got {value}")
         resolved[key] = value
-    return resolved
+    return DfsHealthConfig(**resolved)
+
+
+@dataclass(frozen=True)
+class DfsHealthSettings:
+    probe_config: DfsHealthConfig
+    mount_root: str | None
+    mount_endpoint: str | None
+
+
+def read_dfs_health_settings(
+    extra_config,
+    server_args,
+    probe_options: DfsHealthConfig | dict[str, Any] | None = None,
+    local_mount_root=None,
+    legacy_mount_root=False,
+) -> DfsHealthSettings:
+    from sglang.srt.mem_cache.storage.mooncake_store.dfs_mount_health import (
+        inherited_mount_endpoint,
+        mount_check_disabled,
+        mount_check_enabled,
+        resolve_mount_root,
+    )
+
+    extra_config = extra_config or {}
+    if probe_options is None:
+        probe_options = extra_config.get(DFS_HEALTH_CONFIG_KEY)
+    probe_config = (
+        probe_options
+        if isinstance(probe_options, DfsHealthConfig)
+        else resolve_dfs_health_config(probe_options, server_args)
+    )
+    mount_options = extra_config.get("_mooncake_dfs_mount_check")
+    disabled = mount_check_disabled(server_args) or bool(
+        mount_options and mount_options["disabled"]
+    )
+    mount_root = None
+    if mount_check_enabled(disabled):
+        if local_mount_root and os.path.isabs(local_mount_root):
+            mount_root = resolve_mount_root(local_mount_root)
+        elif legacy_mount_root:
+            mount_root = resolve_mount_root()
+    mount_endpoint = None
+    if mount_root is not None:
+        mount_endpoint = (
+            inherited_mount_endpoint()
+            if mount_options is None
+            else mount_options.get("endpoint")
+        )
+    return DfsHealthSettings(probe_config, mount_root, mount_endpoint)
 
 
 def inject_dfs_health_config(
@@ -74,8 +135,10 @@ def inject_dfs_health_config(
     offload from resolving the same command-line settings differently.
     """
     resolved_extra_config = dict(extra_config or {})
-    resolved_extra_config[DFS_HEALTH_CONFIG_KEY] = resolve_dfs_health_config(
-        resolved_extra_config.get(DFS_HEALTH_CONFIG_KEY), server_args=server_args
+    resolved_extra_config[DFS_HEALTH_CONFIG_KEY] = asdict(
+        resolve_dfs_health_config(
+            resolved_extra_config.get(DFS_HEALTH_CONFIG_KEY), server_args=server_args
+        )
     )
     from sglang.srt.mem_cache.storage.mooncake_store.dfs_mount_health import (
         inherited_mount_endpoint,
@@ -120,7 +183,7 @@ class MooncakeDfsHealthManager:
     def __init__(
         self,
         store: Any,
-        config: dict[str, int] | None = None,
+        config: DfsHealthConfig | dict[str, Any] | None = None,
         *,
         defer_policy_application: bool = False,
         mount_root: str | None = None,
@@ -128,11 +191,12 @@ class MooncakeDfsHealthManager:
     ):
         self._store = store
         self._defer_policy_application = defer_policy_application
-        config = resolve_dfs_health_config(config)
-        self._interval_s = config["probe_interval_s"]
-        self._failure_threshold = config["failure_threshold"]
-        self._success_threshold = config["success_threshold"]
-        self._probe_timeout_s = config["probe_timeout_s"]
+        if not isinstance(config, DfsHealthConfig):
+            config = resolve_dfs_health_config(config)
+        self._interval_s = config.probe_interval_s
+        self._failure_threshold = config.failure_threshold
+        self._success_threshold = config.success_threshold
+        self._probe_timeout_s = config.probe_timeout_s
         self._lock = threading.Lock()
         self._policy_lock = threading.Lock()
         self._stop = threading.Event()
@@ -172,7 +236,11 @@ class MooncakeDfsHealthManager:
             self._mount_subscriber = MountHealthSubscriber(
                 mount_endpoint,
                 mount_root,
-                config,
+                {
+                    "probe_interval_s": config.probe_interval_s,
+                    "failure_threshold": config.failure_threshold,
+                    "success_threshold": config.success_threshold,
+                },
                 self._on_mount_state,
                 self._on_mount_ipc_state,
             )

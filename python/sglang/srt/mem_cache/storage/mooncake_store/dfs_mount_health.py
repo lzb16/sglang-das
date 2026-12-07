@@ -18,7 +18,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Mapping, TypedDict, cast
 
 logger = logging.getLogger(__name__)
 PRESENT = "PRESENT"
@@ -50,13 +50,13 @@ def split_dfs_path(root: str) -> tuple[str, ...]:
     return tuple("/" + "/".join(parts[:i]) for i in range(1, len(parts) + 1))
 
 
-def resolve_mount_root() -> str | None:
+def resolve_mount_root(explicit_root: str | None = None) -> str | None:
     """Resolve explicit POSIX roots without guessing the native package default.
 
     Native packages can supply their own default. When neither environment
     variable specifies a root, retain native I/O probes and skip mount inspection.
     """
-    root = os.environ.get("MOONCAKE_DFS_ROOT_DIR") or os.environ.get(
+    root = explicit_root or os.environ.get("MOONCAKE_DFS_ROOT_DIR") or os.environ.get(
         "MOONCAKE_DISTRIBUTED_ROOT_DIR"
     )
     if not root:
@@ -140,81 +140,24 @@ def _receive(stream: socket.socket, deadline: float | None = None) -> dict:
     return json.loads(data.split(b"\n", 1)[0])
 
 
-def _send(stream: socket.socket, message: dict, deadline: float | None = None) -> None:
+def _send(
+    stream: socket.socket, message: Mapping[str, object], deadline: float | None = None
+) -> None:
     if deadline is not None:
         _set_deadline(stream, deadline)
     stream.sendall(json.dumps(message).encode() + b"\n")
 
 
-class MountHealthService:
-    """One instance owned by the launcher, not by an individual subscriber.
-
-    The first subscriber supplies the already-resolved shared probe settings.
-    Later subscribers must agree, rather than silently using different limits.
-    The same thread handles registrations, inspections and state publication.
-    """
-
-    def __init__(self):
-        self._listener = socket.socket()
-        self._listener.bind(("127.0.0.1", 0))
-        self._listener.listen(128)
-        self._listener.settimeout(0.2)
-        self._token = secrets.token_hex(32)
-        self.endpoint = json.dumps([self._listener.getsockname()[1], self._token])
-        self._view = _mount_view()
-        self._stop = threading.Event()
-        self._thread = None
-        self._config = None
-        self._directories = ()
-        self._root = ""
+class _MountPathHealth:
+    def __init__(self, root: str, config: dict[str, int]):
+        self._config = config
+        self._root = root
         self.mount_present = False
         self._successes = 0
         self._failures = 0
         self._first = True
         self._next_check = 0.0
         self._last_diagnostic = 0.0
-        self._last_iteration_warning = float("-inf")
-
-    def start(self) -> None:
-        if self._thread is not None:
-            return
-        self._thread = threading.Thread(
-            target=self._run, name="mooncake-dfs-mount-check", daemon=True
-        )
-        self._thread.start()
-
-    def close(self) -> None:
-        self._stop.set()
-        if self._thread is not None and self._thread is not threading.current_thread():
-            self._thread.join(timeout=1.0)
-        self._listener.close()
-
-    def _configure(self, request: dict) -> None:
-        if request["view"] != self._view:
-            raise ValueError(
-                "DFS mount service and subscriber have different mount views"
-            )
-        root = request["root"]
-        directories = split_dfs_path(root)
-        config = {
-            key: int(request["config"][key])
-            for key in ("probe_interval_s", "failure_threshold", "success_threshold")
-        }
-        if any(value <= 0 for value in config.values()):
-            raise ValueError("DFS mount health settings must be positive")
-        if self._config is not None:
-            if self._directories != directories or config != self._config:
-                raise ValueError(
-                    "DFS mount subscribers must share a root and health settings"
-                )
-            return
-        self._root = root
-        self._directories = directories
-        self._config = config
-        logger.info(
-            "DFS mount service initial state=false root=%s config=%s", root, config
-        )
-        self._inspect()
 
     def _inspect(self) -> None:
         try:
@@ -265,25 +208,90 @@ class MountHealthService:
                 first and result.status == PRESENT,
             )
 
+class _MountCheckRegistration(TypedDict):
+    token: str
+    view: str
+    root: str
+    config: dict[str, int]
+
+
+class MountHealthService:
+    """Run one health check per registered path for the launcher's workers."""
+
+    def __init__(self):
+        self._listener = socket.socket()
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(128)
+        self._listener.settimeout(0.2)
+        self._token = secrets.token_hex(32)
+        self.endpoint = json.dumps([self._listener.getsockname()[1], self._token])
+        self._view = _mount_view()
+        self._stop = threading.Event()
+        self._thread = None
+        self._checks: dict[str, _MountPathHealth] = {}
+        self._last_iteration_warning = float("-inf")
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="mooncake-dfs-mount-check", daemon=True
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.0)
+        self._listener.close()
+
+    def _register_mount_check(
+        self, registration: _MountCheckRegistration
+    ) -> _MountPathHealth:
+        if registration["view"] != self._view:
+            raise ValueError(
+                "DFS mount service and subscriber have different mount views"
+            )
+        root = registration["root"]
+        split_dfs_path(root)
+        root = posixpath.normpath("/" + root.lstrip("/"))
+        config = {
+            key: int(registration["config"][key])
+            for key in ("probe_interval_s", "failure_threshold", "success_threshold")
+        }
+        if any(value <= 0 for value in config.values()):
+            raise ValueError("DFS mount health settings must be positive")
+        check = self._checks.get(root)
+        if check is None:
+            check = _MountPathHealth(root, config)
+            self._checks[root] = check
+            check._inspect()
+        elif check._config != config:
+            raise ValueError("Subscribers for the same DFS path must share health settings")
+        return check
+
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                if self._config is not None and time.monotonic() >= self._next_check:
-                    self._inspect()
+                for check in self._checks.values():
+                    if time.monotonic() >= check._next_check:
+                        check._inspect()
                 try:
                     connection, _ = self._listener.accept()
                 except socket.timeout:
                     continue
                 with connection:
                     deadline = time.monotonic() + 0.5
-                    request = _receive(connection, deadline)
+                    registration = cast(
+                        _MountCheckRegistration, _receive(connection, deadline)
+                    )
                     if not secrets.compare_digest(
-                        request.get("token", ""), self._token
+                        registration.get("token", ""), self._token
                     ):
                         continue
                     try:
-                        self._configure(request)
-                        response = {"present": self.mount_present}
+                        check = self._register_mount_check(registration)
+                        response = {"present": check.mount_present}
                     except (ValueError, KeyError, TypeError) as exc:
                         response = {"error": str(exc)}
                     _send(connection, response, deadline)
@@ -376,7 +384,7 @@ class MountHealthSubscriber:
     ):
         split_dfs_path(root)
         self._port, self._token = json.loads(endpoint)
-        self._request = {
+        self._registration: _MountCheckRegistration = {
             "token": self._token,
             "view": _mount_view(),
             "root": root,
@@ -395,7 +403,7 @@ class MountHealthSubscriber:
     def _fetch(self) -> bool:
         deadline = time.monotonic() + 1.0
         with socket.create_connection(("127.0.0.1", self._port), timeout=1.0) as stream:
-            _send(stream, self._request, deadline)
+            _send(stream, self._registration, deadline)
             response = _receive(stream, deadline)
         if "error" in response:
             raise ValueError(response["error"])

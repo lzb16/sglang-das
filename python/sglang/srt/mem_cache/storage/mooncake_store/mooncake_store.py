@@ -12,7 +12,7 @@ import uuid
 import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import requests
 import torch
@@ -36,6 +36,9 @@ from sglang.srt.mem_cache.storage.mooncake_store.compat import (
 from sglang.srt.observability.metrics_collector import StorageMetrics
 from sglang.srt.runtime_context import get_server_args
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import DfsHealthConfig
 
 DEFAULT_LOCAL_BUFFER_SIZE = int(
     __import__("os").environ.get(
@@ -433,7 +436,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         mem_pool: HostKVCache = None,
         enable_client_http_server: Optional[bool] = None,
         enable_dfs_prefetch: Optional[bool] = None,
-        dfs_health_config: Optional[dict[str, int]] = None,
+        dfs_health_config: Optional["DfsHealthConfig | dict[str, Any]"] = None,
     ):
         MooncakeBaseStore.__init__(self)
         self._dfs_health_manager = None
@@ -451,8 +454,20 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if storage_config
                 else None
             )
-            if dfs_health_config is None and extra_config:
-                dfs_health_config = extra_config.get("_mooncake_dfs_health_config")
+            try:
+                server_args = get_server_args()
+            except ValueError:
+                server_args = None
+            legacy_distributed_dfs = (
+                os.environ.get("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR")
+                == "distributed_storage_backend"
+            )
+            dfs_health_settings = self._prepare_dfs_health_settings(
+                extra_config,
+                server_args,
+                dfs_health_config,
+                legacy_distributed_dfs,
+            )
             if enable_client_http_server is None:
                 enable_client_http_server = bool(
                     getattr(storage_config, "enable_storage_metrics", False)
@@ -595,6 +610,17 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 raise RuntimeError(
                     f"Failed to setup Mooncake store, error code: {ret_code}"
                 )
+            coordinate_health_policy = (
+                dfs_health_settings is not None
+                and storage_config is not None
+                and torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+                and (
+                    getattr(storage_config, "tp_size", 1) > 1
+                    or getattr(storage_config, "attn_cp_size", 1) > 1
+                    or getattr(storage_config, "pp_size", 1) > 1
+                )
+            )
             try:
                 service_endpoint = _get_service_endpoint(get_server_args())
             except (TypeError, ValueError) as exc:
@@ -639,81 +665,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     if self._client_metrics_reporter is not None:
                         weakref.finalize(self, self._client_metrics_reporter.close)
             logger.info("Mooncake store setup successfully.")
-
-            distributed_dfs = (
-                os.environ.get("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR")
-                == "distributed_storage_backend"
+            self._init_dfs_health_manager(
+                dfs_health_settings,
+                coordinate_health_policy=coordinate_health_policy,
+                legacy_distributed_dfs=legacy_distributed_dfs,
             )
-            if distributed_dfs and not supports_feature(self.store, "dfs_health"):
-                logger.warning(
-                    "Mooncake package lacks DFS health/policy APIs; preserving its "
-                    "legacy DFS behavior without SGLang health-based failover."
-                )
-            elif distributed_dfs:
-                from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import (
-                    MooncakeDfsHealthManager,
-                    inject_dfs_health_config,
-                    resolve_dfs_health_config,
-                )
-                from sglang.srt.mem_cache.storage.mooncake_store.dfs_mount_health import (
-                    mount_check_enabled,
-                    resolve_mount_root,
-                    standalone_mount_endpoint,
-                )
-
-                try:
-                    args = get_server_args()
-                except ValueError:
-                    args = None
-                # Resolve at the common storage entry point so startup,
-                # runtime attachment and direct/decode offload agree.
-                resolved_config = inject_dfs_health_config(extra_config, args)
-                dfs_health_config = resolve_dfs_health_config(
-                    dfs_health_config
-                    if dfs_health_config is not None
-                    else resolved_config["_mooncake_dfs_health_config"],
-                    server_args=args,
-                )
-                mount_options = (extra_config or {}).get("_mooncake_dfs_mount_check")
-                if mount_options is None:
-                    mount_options = resolved_config["_mooncake_dfs_mount_check"]
-                mount_root = None
-                mount_endpoint = None
-                if mount_check_enabled(mount_options["disabled"]):
-                    mount_root = resolve_mount_root()
-                if mount_root is not None:
-                    mount_endpoint = mount_options.get("endpoint")
-                    if not mount_endpoint:
-                        if (
-                            torch.distributed.is_available()
-                            and torch.distributed.is_initialized()
-                            and torch.distributed.get_world_size() > 1
-                        ):
-                            logger.warning(
-                                "No launcher-local DFS mount service is available; "
-                                "using a process-local service for this storage instance"
-                            )
-                        mount_endpoint = standalone_mount_endpoint()
-
-                # Constructor installs fail-closed read/write policy before
-                # warmup. No setup parameter is used for the initial policy.
-                coordinate_health_policy = (
-                    storage_config is not None
-                    and torch.distributed.is_available()
-                    and torch.distributed.is_initialized()
-                    and (
-                        getattr(storage_config, "tp_size", 1) > 1
-                        or getattr(storage_config, "attn_cp_size", 1) > 1
-                        or getattr(storage_config, "pp_size", 1) > 1
-                    )
-                )
-                self._dfs_health_manager = MooncakeDfsHealthManager(
-                    self.store,
-                    dfs_health_config,
-                    defer_policy_application=coordinate_health_policy,
-                    mount_root=mount_root,
-                    mount_endpoint=mount_endpoint,
-                )
 
             self.local_rank = (
                 storage_config.tp_rank if storage_config is not None else 0
@@ -778,6 +734,98 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         except Exception as exc:
             logger.error("An error occurred while loading the configuration: %s", exc)
             raise
+
+    def _prepare_dfs_health_settings(
+        self, extra_config, server_args, dfs_health_config, legacy_distributed_dfs
+    ):
+        if not supports_feature(self.store, "dfs_health") or not (
+            legacy_distributed_dfs
+            or callable(getattr(self.store, "get_dfs_enabled", None))
+            or callable(getattr(self.store, "has_dfs_backend_configured", None))
+        ):
+            return None
+
+        from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import (
+            read_dfs_health_settings,
+        )
+
+        try:
+            return read_dfs_health_settings(
+                extra_config,
+                server_args,
+                probe_options=dfs_health_config,
+                legacy_mount_root=True,
+            )
+        except ValueError as exc:
+            logger.warning("Skipping Mooncake DFS health checks: %s", exc)
+            return None
+
+    def _init_dfs_health_manager(
+        self,
+        dfs_health_settings,
+        coordinate_health_policy,
+        legacy_distributed_dfs=None,
+    ):
+        get_dfs_enabled = getattr(self.store, "get_dfs_enabled", None)
+        if callable(get_dfs_enabled):
+            dfs_enabled = get_dfs_enabled()
+            if dfs_enabled not in (0, 1):
+                raise RuntimeError(
+                    f"Mooncake get_dfs_enabled() failed: {dfs_enabled}"
+                )
+            distributed_dfs = dfs_enabled == 1
+        else:
+            is_dfs_configured = getattr(
+                self.store, "has_dfs_backend_configured", None
+            )
+            if callable(is_dfs_configured):
+                distributed_dfs = bool(is_dfs_configured())
+            elif legacy_distributed_dfs is not None:
+                distributed_dfs = legacy_distributed_dfs
+            elif supports_feature(self.store, "dfs_health"):
+                raise RuntimeError(
+                    "Mooncake DFS health APIs require get_dfs_enabled(); "
+                    "install a matching Mooncake package."
+                )
+            else:
+                distributed_dfs = False
+        if distributed_dfs and not supports_feature(self.store, "dfs_health"):
+            logger.warning(
+                "Mooncake package lacks DFS health/policy APIs; preserving its "
+                "legacy DFS behavior without SGLang health-based failover."
+            )
+        elif distributed_dfs:
+            if dfs_health_settings is None:
+                rc = self.store.set_dfs_access_policy(False, False)
+                if rc != 0:
+                    raise RuntimeError(
+                        f"Failed to disable DFS without health checks: {rc}"
+                    )
+                self._dfs_health_disabled = True
+                return
+
+            from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import (
+                MooncakeDfsHealthManager,
+            )
+
+            # Standalone callers can supply a path without a launcher endpoint.
+            mount_endpoint = dfs_health_settings.mount_endpoint
+            if dfs_health_settings.mount_root is not None and mount_endpoint is None:
+                from sglang.srt.mem_cache.storage.mooncake_store.dfs_mount_health import (
+                    standalone_mount_endpoint,
+                )
+
+                mount_endpoint = standalone_mount_endpoint()
+
+            # Constructor installs fail-closed read/write policy before
+            # warmup. No setup parameter is used for the initial policy.
+            self._dfs_health_manager = MooncakeDfsHealthManager(
+                self.store,
+                dfs_health_settings.probe_config,
+                defer_policy_application=coordinate_health_policy,
+                mount_root=dfs_health_settings.mount_root,
+                mount_endpoint=mount_endpoint,
+            )
 
     @staticmethod
     def _iter_host_pool_buffers(host_pool: HostKVCache):
@@ -1630,6 +1678,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self._dfs_health_manager = None
 
     def get_local_dfs_health_policy(self) -> tuple[bool, bool] | None:
+        if getattr(self, "_dfs_health_disabled", False):
+            return False, False
         if self._dfs_health_manager is None:
             return None
         return self._dfs_health_manager.local_policy()

@@ -338,9 +338,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             dp_rank=getattr(params, "dp_rank", None),
         )
         if storage is None:
-            from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import (
-                resolve_dfs_health_config,
-            )
             from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
                 MooncakeStore,
             )
@@ -350,7 +347,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 mem_pool=None,
                 enable_client_http_server=params.enable_metrics,
                 enable_dfs_prefetch=self.host_prefetch_enabled,
-                dfs_health_config=resolve_dfs_health_config(server_args=server_args),
             )
         else:
             self.storage = storage

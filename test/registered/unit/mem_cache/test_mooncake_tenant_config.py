@@ -494,16 +494,101 @@ class TestMooncakePrefetchSetup(unittest.TestCase):
             patch.dict(
                 os.environ,
                 {
-                    "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "distributed_storage_backend"
+                    "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "distributed_storage_backend",
+                    "MOONCAKE_DFS_FS_ADAPTER": "posix",
+                    "SGLANG_MOONCAKE_DFS_HEALTH_PROBE_INTERVAL_S": "invalid",
                 },
             ),
+            patch(
+                "sglang.srt.mem_cache.storage.mooncake_store.dfs_health.read_dfs_health_settings"
+            ) as read_settings,
+        ):
+            store = MooncakeStore(_make_storage_config())
+        read_settings.assert_not_called()
+        self.assertIsNone(store.get_local_dfs_health_policy())
+
+    def test_dfs_health_uses_initialized_backend_state(self):
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeStore,
+        )
+
+        class ConfiguredStore(FakeMooncakeDistributedStore):
+            instances = []
+
+            def get_dfs_enabled(self):
+                return self.dfs_enabled
+
+            def probe_dfs_read(self):
+                return 0
+
+            def probe_dfs_write(self):
+                return 0
+
+            def set_dfs_access_policy(self, allow_read, allow_write):
+                return 0
+
+        with (
+            patch.dict("sys.modules", _fake_mooncake_modules(ConfiguredStore)),
+            patch.dict(os.environ, {"MOONCAKE_DFS_FS_ADAPTER": "hf3fs"}),
             patch(
                 "sglang.srt.mem_cache.storage.mooncake_store.dfs_health.MooncakeDfsHealthManager"
             ) as manager,
         ):
-            store = MooncakeStore(_make_storage_config())
-        manager.assert_not_called()
-        self.assertIsNone(store.get_local_dfs_health_policy())
+            ConfiguredStore.dfs_enabled = 1
+            MooncakeStore(_make_storage_config())
+            manager.assert_called_once()
+            manager.reset_mock()
+            ConfiguredStore.dfs_enabled = 0
+            MooncakeStore(_make_storage_config())
+            manager.assert_not_called()
+            ConfiguredStore.dfs_enabled = -1
+            with self.assertRaisesRegex(RuntimeError, "get_dfs_enabled"):
+                MooncakeStore(_make_storage_config())
+            manager.assert_not_called()
+
+        class LegacyQueryStore(ConfiguredStore):
+            get_dfs_enabled = None
+
+            def has_dfs_backend_configured(self):
+                return self.dfs_enabled == 1
+
+        with (
+            patch.dict("sys.modules", _fake_mooncake_modules(LegacyQueryStore)),
+            patch(
+                "sglang.srt.mem_cache.storage.mooncake_store.dfs_health.MooncakeDfsHealthManager"
+            ) as manager,
+        ):
+            LegacyQueryStore.dfs_enabled = 1
+            MooncakeStore(_make_storage_config())
+            manager.assert_called_once()
+
+        class MissingQueryStore(ConfiguredStore):
+            get_dfs_enabled = None
+
+        with (
+            patch.dict("sys.modules", _fake_mooncake_modules(MissingQueryStore)),
+            patch.dict(os.environ, {"MOONCAKE_DFS_FS_ADAPTER": "hf3fs"}),
+            patch(
+                "sglang.srt.mem_cache.storage.mooncake_store.dfs_health.MooncakeDfsHealthManager"
+            ) as manager,
+        ):
+            with patch.dict(os.environ, {
+                "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "bucket_storage_backend",
+                "SGLANG_MOONCAKE_DFS_HEALTH_FAILURE_THRESHOLD": "invalid",
+            }):
+                MooncakeStore(_make_storage_config())
+                manager.assert_not_called()
+
+            explicit = {"failure_threshold": 4}
+            with patch.dict(os.environ, {
+                "MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR": "distributed_storage_backend",
+                "SGLANG_MOONCAKE_DFS_HEALTH_FAILURE_THRESHOLD": "invalid",
+            }):
+                store = MooncakeStore(_make_storage_config())
+                manager.assert_not_called()
+                self.assertEqual(store.get_local_dfs_health_policy(), (False, False))
+                MooncakeStore(_make_storage_config(), dfs_health_config=explicit)
+                self.assertEqual(manager.call_args.args[1].failure_threshold, 4)
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ assert _SPEC is not None and _SPEC.loader is not None
 _MODULE = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MODULE)
 AVAILABLE = _MODULE.AVAILABLE
+DfsHealthConfig = _MODULE.DfsHealthConfig
 UNAVAILABLE = _MODULE.UNAVAILABLE
 MooncakeDfsHealthManager = _MODULE.MooncakeDfsHealthManager
 inject_dfs_health_config = _MODULE.inject_dfs_health_config
@@ -69,24 +70,24 @@ class MooncakeDfsHealthManagerTest(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             self.assertEqual(
                 resolve_dfs_health_config(server_args=server_args),
-                {
-                    "probe_interval_s": 8,
-                    "failure_threshold": 5,
-                    "success_threshold": 6,
-                    "probe_timeout_s": 7,
-                },
+                DfsHealthConfig(
+                    probe_interval_s=8,
+                    failure_threshold=5,
+                    success_threshold=6,
+                    probe_timeout_s=7,
+                ),
             )
 
     def test_resolver_uses_defaults_when_unset(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(
                 resolve_dfs_health_config(),
-                {
-                    "probe_interval_s": 5,
-                    "failure_threshold": 2,
-                    "success_threshold": 2,
-                    "probe_timeout_s": 25,
-                },
+                DfsHealthConfig(
+                    probe_interval_s=5,
+                    failure_threshold=2,
+                    success_threshold=2,
+                    probe_timeout_s=25,
+                ),
             )
 
     def test_resolver_rejects_non_positive_value(self):
