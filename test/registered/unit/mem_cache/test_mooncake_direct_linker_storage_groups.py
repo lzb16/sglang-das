@@ -11,6 +11,9 @@ import pytest
 import torch
 
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+    _build_dsa_device_pool_group,
+)
 from sglang.srt.mem_cache.linker_storage_groups import (
     StoragePageRef,
     group_storage_refs,
@@ -234,6 +237,7 @@ def construct_linker(
     host_prefetch=False,
     range_config=None,
     page_wise=False,
+    pool_group=None,
 ):
     original = make_linker()
     kvcache = SimpleNamespace(layer_num=4, index_k_with_scale_buffer=[], kv_buffer=[])
@@ -261,7 +265,7 @@ def construct_linker(
     monkeypatch.setattr(
         direct_module,
         "resolve_hybrid_device_pool_group",
-        lambda **kwargs: original.pool_group,
+        lambda **kwargs: original.pool_group if pool_group is None else pool_group,
     )
     monkeypatch.setattr(MooncakeDirectLinker, "register_buffers", lambda self: None)
     monkeypatch.setattr(threading.Thread, "start", lambda self: None)
@@ -374,7 +378,7 @@ def test_opt_in_namespace_and_legacy_default(monkeypatch):
 
 
 @pytest.mark.parametrize("page_wise", [False, True])
-def test_packed_dsa_page_round_trip(monkeypatch, page_wise):
+def test_dsa_page_round_trip(monkeypatch, page_wise):
     monkeypatch.setenv("SGLANG_MOONCAKE_READ_LAYOUT", "0")
     kv = [torch.full((128, 1), fill, dtype=torch.uint8) for fill in (17, 31)]
     indexer = [
@@ -394,29 +398,24 @@ def test_packed_dsa_page_round_trip(monkeypatch, page_wise):
     linker.page_wise_load_threshold = 1
     linker.storage._dfs_health_manager = None
     objects = linker.storage.store.objects
-    legacy_key = "tenant_model_page_tp0_cp0_pp0_k"
-    packed_key = "tenant_model_page_tp0_cp0_pp0_p"
-    legacy_value = bytes(132)
-    objects[legacy_key] = legacy_value
+    expected_objects = {
+        "tenant_model_page_tp0_cp0_pp0_k": b"".join(
+            data[:64].numpy().tobytes() for data in kv
+        ),
+        "tenant_model_page_tp0_cp0_pp0_indexer": b"".join(
+            index[0].numpy().tobytes() for index in indexer
+        ),
+    }
 
     write = PoolTransfer(PoolName.KV, keys=["page"], device_indices=torch.arange(64))
     try:
-        assert linker.lookup("packed", [write]) == []
-        assert linker.storage.store.exists_calls == [[packed_key]]
+        assert linker.lookup("dsa", [write]) == []
         assert linker.storage.batch_set_v2(expanded(linker, write)) == {
-            PoolName.KV: [True]
+            PoolName.KV: [True],
+            PoolName.INDEXER: [True],
         }
-        assert objects == {
-            legacy_key: legacy_value,
-            packed_key: b"".join(
-                data[:64].numpy().tobytes() + index[0].numpy().tobytes()
-                for data, index in zip(kv, indexer)
-            ),
-        }
-        del objects[legacy_key]
-        linker.storage.store.exists_calls.clear()
-        assert linker.lookup("packed", [write]) == [1]
-        assert linker.storage.store.exists_calls == [[packed_key]]
+        assert objects == expected_objects
+        assert linker.lookup("dsa", [write]) == [1]
 
         for data in kv:
             data[64:].zero_()
@@ -428,8 +427,7 @@ def test_packed_dsa_page_round_trip(monkeypatch, page_wise):
         for data, index in zip(kv, indexer):
             torch.testing.assert_close(data[64:], data[:64])
             torch.testing.assert_close(index[1], index[0])
-        assert linker.storage.store.get_calls[0][0] == [packed_key]
-        assert linker.storage.store.get_calls[0][2] == [[0, 64, 66, 130]]
+        assert set(linker.storage.store.session_start_calls[0]) == set(expected_objects)
     finally:
         linker.load_io_executor.shutdown()
 
@@ -807,8 +805,8 @@ def test_grouped_range_failure_releases_sessions_without_ready_layer():
 
 
 @pytest.mark.parametrize("size", [128, 256])
-def test_packed_dsa_grouped_prefetch_range_round_trip(monkeypatch, size):
-    """The packed KV/indexer suffix and multi-buffer layers survive partial reads."""
+def test_dsa_grouped_prefetch_range_round_trip(monkeypatch, size):
+    """Separate KV/indexer objects survive prefetched partial reads."""
     monkeypatch.setenv("SGLANG_MOONCAKE_READ_PLAN", "1")
     kv = [
         torch.arange(64 * 8 * w, dtype=torch.int64)
@@ -840,8 +838,8 @@ def test_packed_dsa_grouped_prefetch_range_round_trip(monkeypatch, size):
         expanded(linker, transfer(keys, list(range(width)), pages_per_object=width))
     )
     store = linker.storage.store
-    assert len(store.objects) == 1
-    assert next(iter(store.objects)).endswith("_p")
+    assert len(store.objects) == 2
+    assert {key.rsplit("_", 1)[-1] for key in store.objects} == {"k", "indexer"}
     with prefetch_worker(linker):
         lookup = replace(
             transfer(keys, list(range(width)), pages_per_object=width),

@@ -239,10 +239,10 @@ def test_grouped_layout_failure_does_not_publish_readiness(
 
 
 @pytest.mark.parametrize("size", [128, 256])
-def test_packed_dsa_layout_prefetch_round_trip(layout_api, monkeypatch, size):
-    """Packed KV and indexer components share the same object source offsets."""
+def test_dsa_layout_prefetch_round_trip(layout_api, monkeypatch, size):
+    """KV and indexer objects retain subpage offsets through ReadLayout."""
     monkeypatch.setenv("SGLANG_MOONCAKE_READ_LAYOUT", "1")
-    groups.test_packed_dsa_grouped_prefetch_range_round_trip(monkeypatch, size)
+    groups.test_dsa_grouped_prefetch_range_round_trip(monkeypatch, size)
 
 
 @pytest.mark.parametrize("borrowed", [False, True])
