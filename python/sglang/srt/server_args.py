@@ -2915,10 +2915,15 @@ class ServerArgs:
         str,
         Arg(
             help="Storage backend for --enable-unified-cache-external-linker.",
-            choices=["mooncake", "mori"],
+            choices=["mooncake", "mori", "cakebox"],
         ),
         NS("memory"),
     ] = "mooncake"
+    cakebox_config: A[
+        Optional[str],
+        "CakeBox SDK configuration as a JSON object string.",
+        NS("memory"),
+    ] = None
     mooncake_page_wise_load_threshold: A[
         int,
         "Deprecated compatibility option; Mooncake direct-linker selects reads "
@@ -8113,6 +8118,13 @@ class ServerArgs:
         1) Layout <-> I/O compatibility for direct conflicts.
         2) Storage <-> layout compatibility (may rewrite layout).
         """
+        from sglang.srt.cakebox_config import validate_cakebox_args
+
+        validate_cakebox_args(
+            self.enable_unified_cache_external_linker,
+            self.unified_cache_external_linker_backend,
+            self.cakebox_config,
+        )
         if self.enable_unified_cache_external_linker:
             if self.enable_hierarchical_cache:
                 raise ValueError(
