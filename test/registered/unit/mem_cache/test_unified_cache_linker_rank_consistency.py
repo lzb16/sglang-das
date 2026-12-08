@@ -18,7 +18,9 @@ from sglang.srt.mem_cache.unified_cache.components import (
 )
 from sglang.srt.mem_cache.unified_cache.components.full_component import FullComponent
 from sglang.srt.mem_cache.unified_cache.components.swa_component import SWAComponent
-from sglang.srt.mem_cache.unified_cache_linker import UnifiedCacheLinkerWrapper
+from sglang.srt.mem_cache.unified_cache_linker import (
+    UnifiedCacheLinkerWrapper,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -107,7 +109,7 @@ def _load_case(rank, fail_pool):
         )
     }
     wrapper.pending_loads = {}
-    wrapper.cache_linker = NS(load=lambda rid, transfers: queued.append(rid) or True)
+    wrapper.cache_linker = NS(load=lambda req, transfers: queued.append(req.rid) or True)
     req = NS(rid="rid", last_node=0, prefix_indices=torch.arange(256), kv=None)
     tail, endpoint = wrapper.load_back(req)
     assert evictions == [128], "even a rank with free capacity must evict consistently"
@@ -153,9 +155,10 @@ def _offload_case(rank):
     )
     wrapper.cache_linker = NS(
         pop_completed_offload=lambda: next(outcomes),
-        offload=lambda transfers: retried.extend(transfers[0].keys) or True,
+        offload=lambda transfers, req=None: retried.extend(transfers[0].keys) or True,
     )
-    wrapper.pending_offloads = [(7, "lock"), (8, "lock")]
+    wrapper.pending_offloads = [(node_id, "lock") for node_id in (7, 8)]
+    wrapper.grouped_offloads = {}
     wrapper.drain_offloads(2)
     assert not nodes[7].external_cache_stored and nodes[8].external_cache_stored
     assert unlocked == [7, 8] and not wrapper.pending_offloads

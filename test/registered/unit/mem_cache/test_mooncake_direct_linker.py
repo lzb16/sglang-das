@@ -236,7 +236,7 @@ def test_lookup_returns_sparse_mamba_boundaries():
         int(key.endswith("_kv") or key[0] in ("b", "d")) for key in keys
     ]
     valid = linker.lookup(
-        "rid",
+        SimpleNamespace(rid="rid"),
         [
             PoolTransfer(name=PoolName.KV, keys=["a", "b", "c", "d"]),
             PoolTransfer(
@@ -276,7 +276,7 @@ def test_lookup_requires_each_pp_shard_for_a_page():
     ]
 
     valid = linker.lookup(
-        "rid",
+        SimpleNamespace(rid="rid"),
         [
             PoolTransfer(name=PoolName.KV, keys=["a", "b"]),
             PoolTransfer(name=PoolName.INDEXER, keys=["a", "b"]),
@@ -373,8 +373,8 @@ def test_every_pp_stage_probes_l3_and_agrees_on_extend_boundary():
             _all_reduce_attn_groups=lambda _tensor, _op: None,
         )
         backend = SimpleNamespace(
-            lookup=lambda rid, transfers: lookups.append(
-                (pp_rank, rid, len(transfers[0].keys))
+            lookup=lambda req, transfers: lookups.append(
+                (pp_rank, req.rid, len(transfers[0].keys))
             )
             or [len(transfers[0].keys)]
         )
@@ -571,7 +571,7 @@ def test_async_offload_pins_node_until_completion():
 
     results = []
     linker = SimpleNamespace(
-        offload=lambda transfers: True,
+        offload=lambda transfers, req=None: True,
         num_completed_offloads=lambda: len(results),
         pop_completed_offload=lambda: results.pop(0),
     )

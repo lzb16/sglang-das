@@ -153,7 +153,7 @@ def _worker(rank, world, rendezvous, out, storage_size, read_layout):
             assert not child.external_cache_stored and unlocks == [(1, 1)]
 
             lookup = transfer(hashes, physical, pages_per_object=pages)
-            local = linker.lookup("r", [lookup])
+            local = linker.lookup(SimpleNamespace(rid="r"), [lookup])
             common = wrapper._sync_restorable_prefix(
                 local, num_pages=pages, device_hit_pages=0
             )
@@ -170,7 +170,9 @@ def _worker(rank, world, rendezvous, out, storage_size, read_layout):
             wrapper.drain_offloads(1)
             assert child.external_cache_stored and unlocks == [(1, 1), (1, 1)]
             common = wrapper._sync_restorable_prefix(
-                linker.lookup("r", [lookup]), num_pages=pages, device_hit_pages=0
+                linker.lookup(SimpleNamespace(rid="r"), [lookup]),
+                num_pages=pages,
+                device_hit_pages=0,
             )
             assert common == pages
             assert linker.revalidate_load([lookup])

@@ -872,6 +872,16 @@ class GlobalServiceTest(unittest.TestCase):
             self.assertEqual([call.args[0] for call in probe.call_args_list],
                              ["/dfs/a", "/dfs/b"])
 
+    def test_cakebox_does_not_need_legacy_backend_descriptor(self):
+        with patch.dict(os.environ, {"MOONCAKE_DFS_FS_ADAPTER": "posix"}, clear=True):
+            service = mount.start_mount_service(_launcher_args(
+                enable_hierarchical_cache=False,
+                enable_unified_cache_external_linker=True,
+                unified_cache_external_linker_backend="cakebox",
+            ))
+            self.assertIsNotNone(service)
+            self.addCleanup(service.close)
+
     def test_configuration_mismatch_is_reported(self):
         service = mount.MountHealthService()
         self.addCleanup(service.close)

@@ -269,12 +269,12 @@ class TestDisabledPrefetchMapFastPath(CustomTestCase):
 
         self.assertEqual(cache.reductions, [1])
         wrapper.cache_linker.prepare_load.assert_not_called()
-        wrapper.cache_linker.revalidate_load.assert_called_once_with([transfer])
+        wrapper.cache_linker.revalidate_load.assert_called_once_with([transfer], req=req)
         wrapper._update_load.assert_called_once_with(
             ExternalLinkerLoadPhase.PREPARE, req, [(component, transfer)], 1
         )
         wrapper._queue_load.assert_called_once_with(
-            "rid", "node", [transfer], anchor="node"
+            req, "node", [transfer], anchor="node"
         )
 
     def test_normal_load_build_error_propagates_after_consensus_and_abort(self):

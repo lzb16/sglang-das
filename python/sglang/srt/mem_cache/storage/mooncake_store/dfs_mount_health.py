@@ -304,6 +304,11 @@ class MountHealthService:
 
 def start_mount_service(server_args):
     """Start a node-local service only for configured Mooncake storage users."""
+    linker_backend = (
+        getattr(server_args, "unified_cache_external_linker_backend", None)
+        if getattr(server_args, "enable_unified_cache_external_linker", False)
+        else None
+    )
     uses_mooncake = (
         getattr(server_args, "hicache_storage_backend", None) == "mooncake"
         and (
@@ -312,11 +317,7 @@ def start_mount_service(server_args):
                 server_args, "disaggregation_decode_enable_offload_kvcache", False
             )
         )
-    ) or (
-        getattr(server_args, "enable_unified_cache_external_linker", False)
-        and getattr(server_args, "unified_cache_external_linker_backend", None)
-        == "mooncake"
-    )
+    ) or linker_backend in ("mooncake", "cakebox")
     if not uses_mooncake:
         return None
     if not mount_check_enabled(
@@ -324,7 +325,8 @@ def start_mount_service(server_args):
     ):
         return None
     if (
-        os.environ.get("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR")
+        linker_backend != "cakebox"
+        and os.environ.get("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR")
         != "distributed_storage_backend"
     ):
         return None

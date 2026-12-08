@@ -269,7 +269,7 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
             False
         )
         linker.host_prefetch_enabled = True
-        self.assertTrue(linker.prepare_load("prefetch", transfers[0]))
+        self.assertTrue(linker._prepare_load_by_rid("prefetch", transfers[0]))
         linker.prefetched.update(linker.objects)
         linker.host_prefetch_entries["rid"] = {
             "state": "dfs_prefetched",
@@ -623,7 +623,7 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
     def test_prefetched_session_is_claimed_and_data_survives_loading(self):
         linker = self._session_linker(prefetch=True, memory=False, page_wise=True)
         transfers = self._transfers()[0]
-        self.assertTrue(linker.prepare_load("prefetch", transfers))
+        self.assertTrue(linker._prepare_load_by_rid("prefetch", transfers))
         linker.prefetched.update(linker.objects)
         linker.host_prefetch_entries["rid"] = {
             "state": "dfs_prefetched",
@@ -643,8 +643,12 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
     def test_shared_key_ends_only_after_last_holder(self):
         linker = self._session_linker(prefetch=True)
         transfers = self._transfers()[0]
-        self.assertTrue(linker.prepare_load("one", transfers))
-        self.assertTrue(linker.prepare_load("two", transfers))
+        self.assertTrue(
+            linker.prepare_load(types.SimpleNamespace(rid="one"), transfers)
+        )
+        self.assertTrue(
+            linker.prepare_load(types.SimpleNamespace(rid="two"), transfers)
+        )
         self.assertTrue(linker.load_layer_wise(0, [transfers], request_ids=["one"]))
         linker.storage.store.batch_get_session_end.assert_not_called()
         self.assertEqual(linker.session_refcounts, {"a": 1, "b": 1})
@@ -667,7 +671,11 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
                     store.batch_get_session_start_with_sources.side_effect = (
                         lambda keys: (partial(keys), ["memory", "unknown"])
                     )
-                    self.assertFalse(linker.prepare_load("rid", self._transfers()[0]))
+                    self.assertFalse(
+                        linker.prepare_load(
+                            types.SimpleNamespace(rid="rid"), self._transfers()[0]
+                        )
+                    )
                 with self.assertLogs(level="ERROR"):
                     self.assertFalse(
                         linker.load_layer_wise(
@@ -779,7 +787,9 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
                 with self.assertLogs():
                     if prefetch:
                         self.assertFalse(
-                            linker.prepare_load("rid", self._transfers()[0])
+                            linker.prepare_load(
+                                types.SimpleNamespace(rid="rid"), self._transfers()[0]
+                            )
                         )
                     else:
                         self.assertFalse(linker.load_layer_wise(0, self._transfers()))
@@ -790,8 +800,12 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
     def test_published_load_cannot_be_cancelled_and_keeps_its_reference(self):
         linker = self._session_linker(prefetch=True)
         transfers = self._transfers()[0]
-        self.assertTrue(linker.prepare_load("cancelled", transfers))
-        self.assertTrue(linker.prepare_load("live", transfers))
+        self.assertTrue(
+            linker.prepare_load(types.SimpleNamespace(rid="cancelled"), transfers)
+        )
+        self.assertTrue(
+            linker.prepare_load(types.SimpleNamespace(rid="live"), transfers)
+        )
         linker.pending_loads = {"cancelled": transfers}
         self.assertFalse(linker.cancel_queued_load("cancelled"))
         self.assertIn("cancelled", linker.pending_loads)
@@ -804,7 +818,9 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
     def test_device_event_failure_releases_prepared_sessions_and_reports_failure(self):
         linker = self._session_linker(prefetch=True)
         transfers = self._transfers()[0]
-        self.assertTrue(linker.prepare_load("rid", transfers))
+        self.assertTrue(
+            linker.prepare_load(types.SimpleNamespace(rid="rid"), transfers)
+        )
         linker.load_queue, linker.completed_loads = Queue(), Queue()
         event = Mock()
         event.synchronize.side_effect = RuntimeError("event failed")
@@ -832,7 +848,10 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
                         store = linker.storage.store
                         if prefetch:
                             self.assertTrue(
-                                linker.prepare_load("rid", self._transfers()[0])
+                                linker.prepare_load(
+                                    types.SimpleNamespace(rid="rid"),
+                                    self._transfers()[0],
+                                )
                             )
                         if failure == "read":
                             store.batch_get_into_multi_buffer_ranges.side_effect = (
@@ -925,7 +944,7 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
         linker.host_prefetch_lock = threading.Lock()
         linker.host_prefetch_entries = {}
         linker.host_prefetch_queue = Queue()
-        linker.prepare_load = Mock(
+        linker._prepare_load_by_rid = Mock(
             side_effect=AssertionError(
                 "session preparation must run on the prefetch worker"
             )
@@ -933,7 +952,7 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
         transfer = PoolTransfer(name=PoolName.KV, keys=["page-a"])
 
         self.assertTrue(linker.submit_host_prefetch("rid", [transfer]))
-        linker.prepare_load.assert_not_called()
+        linker._prepare_load_by_rid.assert_not_called()
         self.assertEqual(linker.get_host_prefetch_status("rid"), "queued")
         queued_rid, queued_transfers = linker.host_prefetch_queue.get_nowait()
         self.assertEqual(queued_rid, "rid")
