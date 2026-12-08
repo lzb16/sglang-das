@@ -67,13 +67,17 @@ def transfer_layouts(linker, request_transfers):
             keys, _ = linker.storage._get_hybrid_page_component_keys(
                 list(transfer.keys), transfer
             )
-            layouts.append((
-                linker.storage._tag_keys(keys),
-                pool.prepare_locations(transfer.host_indices),
-                pool.packed,
-                [pool.get_layer_range_components(layer) or []
-                 for layer in range(linker.num_layers)],
-            ))
+            layouts.append(
+                (
+                    linker.storage._tag_keys(keys),
+                    pool.prepare_locations(transfer.host_indices),
+                    pool.packed,
+                    [
+                        pool.get_layer_range_components(layer) or []
+                        for layer in range(linker.num_layers)
+                    ],
+                )
+            )
     return layouts
 
 

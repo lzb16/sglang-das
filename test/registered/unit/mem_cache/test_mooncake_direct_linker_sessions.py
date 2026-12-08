@@ -926,28 +926,45 @@ class TestMooncakeDirectLinkerSessions(CustomTestCase):
         for page_wise in (False, True):
             for read_layout in (False, True):
                 for code in (-1607, -1608):
-                    with self.subTest(page_wise=page_wise, read_layout=read_layout, code=code):
+                    with self.subTest(
+                        page_wise=page_wise, read_layout=read_layout, code=code
+                    ):
                         if read_layout:
-                            linker, transfers, native, *_ = self._page_layout_linker(True)
+                            linker, transfers, native, *_ = self._page_layout_linker(
+                                True
+                            )
                             linker.enable_page_wise_load = page_wise
                             linker.storage.store.batch_get_into_layouts.side_effect = (
-                                lambda layouts: [[code] * len(layout.keys) for layout in layouts]
+                                lambda layouts: [
+                                    [code] * len(layout.keys) for layout in layouts
+                                ]
                             )
                         else:
-                            linker = self._session_linker(memory=False, page_wise=page_wise)
+                            linker = self._session_linker(
+                                memory=False, page_wise=page_wise
+                            )
                             transfers, native = self._transfers(), None
-                            linker.storage.store.batch_get_into_multi_buffer_ranges.side_effect = (
-                                lambda keys, *_: [code] * len(keys)
+                            linker.storage.store.batch_get_into_multi_buffer_ranges.side_effect = lambda keys, *_: [
+                                code
+                            ] * len(
+                                keys
                             )
                         report = linker.storage._report_dfs_operation_timeout = Mock()
-                        with patch.dict("sys.modules", {"mooncake.store": native}), self.assertLogs(level="ERROR"):
+                        with patch.dict(
+                            "sys.modules", {"mooncake.store": native}
+                        ), self.assertLogs(level="ERROR"):
                             self.assertFalse(linker.load_layer_wise(0, transfers))
                         if code == -1607:
                             report.assert_called_once_with("read", code)
                         else:
                             report.assert_not_called()
                         self.assertFalse(linker.active)
-                        self.assertTrue(all(f.done() and f.exception() for f in linker.layer_done_counter.futures[0]))
+                        self.assertTrue(
+                            all(
+                                f.done() and f.exception()
+                                for f in linker.layer_done_counter.futures[0]
+                            )
+                        )
 
 
 if __name__ == "__main__":

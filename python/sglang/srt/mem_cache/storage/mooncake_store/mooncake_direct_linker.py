@@ -199,11 +199,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             )
         self.page_size = params.page_size
         self.enable_page_wise_load = server_args.mooncake_enable_page_wise_load
-        if self.page_wise_load_threshold <= 0:
-            raise ValueError(
-                "--mooncake-page-wise-load-threshold must be positive, got "
-                f"{self.page_wise_load_threshold}."
-            )
         kvcache = params.token_to_kv_pool_allocator.get_kvcache()
         self.pool_group = resolve_hybrid_device_pool_group(
             kvcache=kvcache,
@@ -532,7 +527,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return True
         policy = getter()
         return policy is None or (bool(policy[0]) and bool(policy[1]))
-
 
     def disable_waiting_queue_prefetch(self) -> None:
         # Startup only, before any request or prefetch submission. Keep the
@@ -1335,7 +1329,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                             try:
                                 self.abort_prepared_load(rid)
                             except BaseException:
-                                logger.exception("Mooncake undispatched session cleanup failed")
+                                logger.exception(
+                                    "Mooncake undispatched session cleanup failed"
+                                )
                 finally:
                     self._finish_prefetch_metrics(list(pending), success is True)
                     self.completed_loads.put((list(pending), success))
@@ -1551,10 +1547,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 )
             if layouts:
                 result = self.storage.store.batch_get_into_layouts(layouts)
-                if not isinstance(result, (list, tuple)) or len(result) != len(expected):
-                    raise RuntimeError("Mooncake layout get returned invalid layout results")
+                if not isinstance(result, (list, tuple)) or len(result) != len(
+                    expected
+                ):
+                    raise RuntimeError(
+                        "Mooncake layout get returned invalid layout results"
+                    )
                 if any(
-                    not isinstance(transferred, (list, tuple)) or list(transferred) != sizes
+                    not isinstance(transferred, (list, tuple))
+                    or list(transferred) != sizes
                     for transferred, sizes in zip(result, expected)
                 ):
                     self._report_range_read_timeout(*result)
@@ -1654,7 +1655,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if layouts:
             result = self.storage.store.batch_get_into_layouts(layouts)
             if not isinstance(result, (list, tuple)) or len(result) != len(expected):
-                raise RuntimeError("Mooncake layout get returned invalid layout results")
+                raise RuntimeError(
+                    "Mooncake layout get returned invalid layout results"
+                )
             if any(
                 not isinstance(transferred, (list, tuple)) or list(transferred) != sizes
                 for transferred, sizes in zip(result, expected)
@@ -1664,7 +1667,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     "Mooncake page-wise layout get failed: "
                     f"transferred={result}, expected={expected}"
                 )
-
 
     def _load_page_wise_ranges(self, counter_index: int, batches, maybe_fail) -> None:
         """Load all layer ranges for each page before exposing the data."""
@@ -1728,7 +1730,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 f"pools={pool_counts}, complete_page: transferred={result}, "
                 f"expected={expected}"
             )
-
 
     def offload(self, transfers: list[PoolTransfer]) -> bool:
         expanded = self.pool_group.resolve_transfers(transfers, allow_partial=True)

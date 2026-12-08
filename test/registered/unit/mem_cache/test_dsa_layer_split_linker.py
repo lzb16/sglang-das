@@ -233,17 +233,30 @@ class TestDsaLayerSplitLinker(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "page sizes"):
             _build_dsa_device_pool_group(_DsaPool(), 2, (_DsaPool(page_size=4),))
 
-    def test_read_plan_metadata_matches_legacy_owned_layer_ranges(self):
+    def test_session_layout_matches_owned_layer_ranges(self):
         indices = torch.tensor([2, 3, 6, 7], dtype=torch.int64)
+        native = SimpleNamespace(
+            ReadComponent=lambda **kw: SimpleNamespace(**kw),
+            ReadLayout=lambda **kw: SimpleNamespace(**kw),
+            ReadKeyMapping=SimpleNamespace(
+                PER_ROW="row", PER_ROW_COMPONENT="component"
+            ),
+        )
         for rank in range(8):
             group = _build_dsa_device_pool_group(
                 _DsaPool(rank), 2, (_DsaPool(rank, layers=1, start=61, rank_offset=7),)
             )
             linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
             linker.num_layers, linker.pools = group.num_layers, group.entry_map
+            linker.layer_done_counter = Mock()
+            read = Mock(
+                side_effect=lambda layouts: [
+                    [sum(c.byte_count for c in layout.components)] * len(layout.keys)
+                    for layout in layouts
+                ]
+            )
             linker.storage = SimpleNamespace(
-                _get_hybrid_page_component_keys=lambda keys, transfer: (keys, 1),
-                _tag_keys=lambda keys: keys,
+                store=SimpleNamespace(batch_get_into_layouts=read)
             )
             transfers = group.resolve_transfers(
                 [
@@ -252,28 +265,50 @@ class TestDsaLayerSplitLinker(unittest.TestCase):
                     )
                 ]
             )
-            layouts = linker._prepare_read_plan_layouts([transfers])
-            for entry, (keys, locations, packed, layout) in zip(group.entries, layouts):
-                self.assertEqual(keys, ["a", "b"])
-                self.assertTrue(packed)
-                for layer in range(group.num_layers):
-                    expected = entry.get_prepared_layer_range_meta(locations, layer)
-                    if expected is None:
-                        self.assertEqual(layout[layer], [])
-                        continue
-                    pointers, sizes, offsets = expected
+            batches = {
+                transfer.name: (
+                    list(transfer.keys),
+                    group.entry_map[transfer.name].prepare_locations(
+                        transfer.host_indices
+                    ),
+                )
+                for transfer in transfers
+            }
+            with patch.dict("sys.modules", {"mooncake.store": native}):
+                linker._load_with_read_layout(0, batches, lambda *args: None)
+            calls = iter(read.call_args_list)
+            for layer in range(group.num_layers):
+                active = [
+                    entry
+                    for entry in group.entries
+                    if entry.get_layer_range_components(layer)
+                ]
+                if not active:
+                    continue
+                layouts = next(calls).args[0]
+                self.assertEqual(len(layouts), len(active))
+                for entry, layout in zip(active, layouts):
+                    self.assertEqual(layout.keys, ["a", "b"])
+                    self.assertEqual(layout.key_mapping, "row")
+                    pointers, sizes, offsets = entry.get_prepared_layer_range_meta(
+                        layout.rows, layer
+                    )
                     actual = [
                         (
                             [
-                                base + row * stride
-                                for base, stride, _, _ in layout[layer]
+                                c.destination_base + row * c.destination_stride
+                                for c in layout.components
                             ],
-                            [size for _, _, size, _ in layout[layer]],
-                            [offset for _, _, _, offset in layout[layer]],
+                            [c.byte_count for c in layout.components],
+                            [c.source_offset for c in layout.components],
                         )
-                        for row in locations
+                        for row in layout.rows
                     ]
                     self.assertEqual(actual, list(zip(pointers, sizes, offsets)))
+            self.assertIsNone(next(calls, None))
+            self.assertEqual(
+                linker.layer_done_counter.complete.call_count, group.num_layers
+            )
 
     def test_missing_owned_buffer_is_rejected(self):
         target = _DsaPool()
