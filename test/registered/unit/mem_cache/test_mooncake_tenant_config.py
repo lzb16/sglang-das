@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+    DEFAULT_LOCAL_BUFFER_SIZE,
     DEFAULT_TENANT_ID,
     MooncakeStoreConfig,
     _get_mooncake_client_http_setup_kwargs,
@@ -98,6 +99,23 @@ def _make_storage_config(tenant_id=DEFAULT_TENANT_ID):
 
 
 class TestMooncakeTenantConfig(unittest.TestCase):
+    def test_setup_ignores_dfs_options_in_extra_config(self):
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
+
+        config = _make_storage_config()
+        config.extra_config["dfs_options"] = {"storage_backend_type": "distributed"}
+        config.extra_config["metadata_cluster_id"] = "cakebox-route"
+        with patch.dict(
+            "sys.modules", _fake_mooncake_modules(FakeMooncakeDistributedStore)
+        ):
+            store = MooncakeStore(config)
+
+        args, kwargs = store.store.setup_calls[0]
+        self.assertEqual(args[3], DEFAULT_LOCAL_BUFFER_SIZE)
+        self.assertNotIn("dfs_options", kwargs)
+        self.assertNotIn("enable_ssd_offload", kwargs)
+        self.assertNotIn("metadata_cluster_id", kwargs)
+
     def test_load_from_extra_config_normalizes_tenant(self):
         cfg = MooncakeStoreConfig.load_from_extra_config(
             {
