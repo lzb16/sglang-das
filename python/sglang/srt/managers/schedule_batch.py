@@ -864,9 +864,11 @@ class Req(ReqDllmMixin):
         multi_item_delimiter_indices: Optional[List[int]] = None,
         session_id: Optional[str] = None,
         cache_salt: Optional[str] = None,
+        business_params: Optional[Dict[str, str]] = None,
     ):
         # Input and output info
         self.rid = rid
+        self.business_params = business_params if business_params is not None else {}
         self.origin_input_ids = origin_input_ids
         self.origin_input_ids_unpadded = (
             origin_input_ids_unpadded

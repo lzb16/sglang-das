@@ -409,13 +409,13 @@ def test_dsa_page_round_trip(monkeypatch, page_wise):
 
     write = PoolTransfer(PoolName.KV, keys=["page"], device_indices=torch.arange(64))
     try:
-        assert linker.lookup("dsa", [write]) == []
+        assert linker.lookup(SimpleNamespace(rid="dsa"), [write]) == []
         assert linker.storage.batch_set_v2(expanded(linker, write)) == {
             PoolName.KV: [True],
             PoolName.INDEXER: [True],
         }
         assert objects == expected_objects
-        assert linker.lookup("dsa", [write]) == [1]
+        assert linker.lookup(SimpleNamespace(rid="dsa"), [write]) == [1]
 
         for data in kv:
             data[64:].zero_()
@@ -983,7 +983,7 @@ def test_metadata_rpc_failure_is_a_local_miss(monkeypatch):
         "_batch_exist",
         lambda keys: (_ for _ in ()).throw(RuntimeError("RPC failed")),
     )
-    assert linker.lookup("r", [transfer(["a", "b"], [0, 1])]) == []
+    assert linker.lookup(SimpleNamespace(rid="r"), [transfer(["a", "b"], [0, 1])]) == []
 
 
 def test_short_session_start_closes_known_successful_sessions(monkeypatch):
@@ -1145,7 +1145,7 @@ def test_cold_prefix_probes_only_first_object_per_pool():
     t = PoolTransfer(
         name=PoolName.KV, keys=keys, storage_refs=make_storage_refs(keys, 0)
     )
-    assert linker.lookup("cold-1m", [t]) == []
+    assert linker.lookup(SimpleNamespace(rid="cold-1m"), [t]) == []
     assert [len(keys) for keys in linker.storage.store.exists_calls] == [1, 1]
 
 

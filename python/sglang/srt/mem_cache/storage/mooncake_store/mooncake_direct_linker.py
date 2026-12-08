@@ -8,6 +8,7 @@ import time
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from queue import Empty, Queue
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -46,6 +47,9 @@ from sglang.srt.observability.metrics_collector import (
     resolve_collector_class,
 )
 from sglang.srt.utils import freeze_gc, get_device_module
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_batch import Req
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
@@ -338,9 +342,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             dp_rank=getattr(params, "dp_rank", None),
         )
         if storage is None:
-            from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import (
-                resolve_dfs_health_config,
-            )
             from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
                 MooncakeStore,
             )
@@ -350,7 +351,6 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 mem_pool=None,
                 enable_client_http_server=params.enable_metrics,
                 enable_dfs_prefetch=self.host_prefetch_enabled,
-                dfs_health_config=resolve_dfs_health_config(server_args=server_args),
             )
         else:
             self.storage = storage
@@ -702,7 +702,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         f"error code: {result}."
                     )
 
-    def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+    def lookup(self, req: Req, transfers: list[PoolTransfer]) -> list[int]:
+        rid = req.rid
         expanded = self.pool_group.resolve_transfers(transfers)
         if not expanded:
             return []
@@ -734,7 +735,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             )
         return restorable
 
-    def revalidate_load(self, transfers: list[PoolTransfer]) -> bool:
+    def revalidate_load(
+        self, transfers: list[PoolTransfer], req: Req | None = None
+    ) -> bool:
         try:
             valid = self._revalidate_load_local(transfers)
         except BaseException:
@@ -801,7 +804,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return False
         return True
 
-    def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
+    def load(self, req: Req, transfers: list[PoolTransfer]) -> bool:
+        rid = req.rid
         # Query establishes a boundary at which every component is restorable;
         # insert then removes pages already resident in L1. Loading is therefore
         # intentionally partial and may contain only a side pool such as SWA.
@@ -833,8 +837,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         pending_load_started[rid] = time.perf_counter()
         return True
 
-    def prepare_load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
+    def prepare_load(self, req: Req, transfers: list[PoolTransfer]) -> bool:
         """Acquire key-indexed Mooncake sessions for a future range read."""
+        return self._prepare_load_by_rid(req.rid, transfers)
+
+    def _prepare_load_by_rid(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         if not self.host_prefetch_enabled:
             return False
         expanded = self.pool_group.resolve_transfers(
@@ -1159,7 +1166,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     entry["state"] = "preparing"
 
                 try:
-                    prepared = self.prepare_load(session_rid, transfers)
+                    prepared = self._prepare_load_by_rid(session_rid, transfers)
                 except BaseException:
                     logger.warning(
                         "Mooncake waiting-queue session preparation failed for rid=%s",
@@ -1250,7 +1257,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         entry["state"] = "preparing"
 
                     try:
-                        prepared = self.prepare_load(session_rid, transfers)
+                        prepared = self._prepare_load_by_rid(session_rid, transfers)
                     except BaseException:
                         logger.warning(
                             "Mooncake waiting-queue session preparation failed for rid=%s",
@@ -2081,7 +2088,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 f"expected={expected}"
             )
 
-    def offload(self, transfers: list[PoolTransfer]) -> bool:
+    def offload(
+        self, transfers: list[PoolTransfer], req: Req | None = None
+    ) -> bool:
         expanded = self.pool_group.resolve_transfers(transfers, allow_partial=True)
         if not expanded:
             return False

@@ -411,7 +411,9 @@ class TestSharedSessionPreparation(CustomTestCase):
             resolve_transfers=lambda *a, **k: transfers
         )
         with mock.patch.object(mooncake_direct_linker.time, "monotonic", clock):
-            self.assertTrue(linker.prepare_load("b", transfers))
+            self.assertTrue(
+                linker.prepare_load(types.SimpleNamespace(rid="b"), transfers)
+            )
         self.assertLess(clock.now, lease_deadline)  # native read now has a live lease
         self.assertEqual(linker.session_refcounts, {"k0": 2, "k1": 2})
         linker._abort_prepared_load_now("b")

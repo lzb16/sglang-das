@@ -110,6 +110,23 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
         )
         return decoded.mm_inputs
 
+    def test_business_params_round_trip(self):
+        req = TokenizedGenerateReqInput(
+            input_text="",
+            input_ids=array("q", [1]),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(),
+            return_logprob=False,
+            logprob_start_len=0,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            business_params={"appid": "a"},
+        )
+        self.assertEqual(self._round_trip(req).business_params, {"appid": "a"})
+
     def test_generate_mm_inputs_round_trip_without_pickle_wrapper(self):
         decoded = self._round_trip(
             TokenizedGenerateReqInput(
@@ -376,6 +393,33 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             self.assertEqual(tensor.device.type, "cpu")
         finally:
             torch.set_default_device(previous_device)
+
+
+class TestBusinessParams(CustomTestCase):
+    def test_batch_parallel_input_ids_share_business_params(self):
+        source = {"appid": "a"}
+        req = GenerateReqInput(
+            input_ids=[[1], [2]], sampling_params={"n": 2}, business_params=source
+        )
+        req.normalize_batch_and_arguments()
+        children = [req[i] for i in range(4)]
+        self.assertEqual([c.business_params["appid"] for c in children], ["a"] * 4)
+        self.assertTrue(all(c.business_params is source for c in children))
+        self.assertEqual([c.input_ids for c in children], [[1], [2], [1], [2]])
+
+    def test_broadcast_and_default(self):
+        for value in (None, {"appid": "a"}):
+            req = GenerateReqInput(text=["a", "b"], business_params=value)
+            req.normalize_batch_and_arguments()
+            self.assertEqual(req[0].business_params, value or {})
+            self.assertIs(req[0].business_params, req[1].business_params)
+
+    def test_invalid_shapes_and_values(self):
+        for value in ({"x": 1}, {1: "x"}, {"x": False}, {"x": {}}, [{"x": "a"}]):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                GenerateReqInput(
+                    text=["a"], business_params=value
+                ).normalize_batch_and_arguments()
 
 
 class TestGenerateReqInputNormalization(CustomTestCase):

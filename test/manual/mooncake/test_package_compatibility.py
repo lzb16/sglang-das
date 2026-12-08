@@ -119,6 +119,7 @@ class TestPackageCompatibility(unittest.TestCase):
                         def _load_config(self, config):
                             return SimpleNamespace(
                                 global_segment_size=1024,
+                                local_buffer_size=0,
                                 check_server=False,
                                 standalone_storage=False,
                                 device_name="",
@@ -134,8 +135,12 @@ class TestPackageCompatibility(unittest.TestCase):
                     namespace = {
                         "HiCacheStorage": type("HiCacheStorage", (), {}),
                         "MooncakeBaseStore": Base,
+                        "MooncakeReadSourcePolicy": SimpleNamespace(DEFAULT=object()),
                         "DEFAULT_TENANT_ID": "default",
-                        "DEFAULT_LOCAL_BUFFER_SIZE": 0,
+                        "_device_for_rank": lambda device, rank: device,
+                        "torch": SimpleNamespace(
+                            distributed=SimpleNamespace(is_available=lambda: False)
+                        ),
                         "logger": logging.getLogger("compat_startup_test"),
                         "setup_store": compat.setup_store,
                         "supports_feature": compat.supports_feature,

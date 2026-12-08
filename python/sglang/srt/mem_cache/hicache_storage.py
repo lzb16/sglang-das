@@ -42,10 +42,55 @@ class HiCacheStorageConfig:
     dp_rank: Optional[int] = None
 
 
+class MooncakeReadSourcePolicy(Enum):
+    # Match the read_policy values accepted by the Mooncake wheel.
+    DEFAULT = 0
+    MEMORY_ONLY = 1
+    DFS_ONLY = 2
+
+
+class MooncakeWriteTargetPolicy(Enum):
+    """SGLang-local targets. The wheel receives replica counts, not these IDs."""
+
+    DEFAULT = 0
+    MEMORY_ONLY = 1
+    DFS_ONLY = 2
+    MEMORY_AND_DFS = 3
+
+    @property
+    def probe_sources(self) -> tuple[MooncakeReadSourcePolicy, ...]:
+        """A key can skip PUT only when every requested source is readable."""
+        source = MooncakeReadSourcePolicy
+        if self is MooncakeWriteTargetPolicy.DEFAULT:
+            return (source.DEFAULT,)
+        if self is MooncakeWriteTargetPolicy.MEMORY_ONLY:
+            return (source.MEMORY_ONLY,)
+        if self is MooncakeWriteTargetPolicy.DFS_ONLY:
+            return (source.DFS_ONLY,)
+        if self is MooncakeWriteTargetPolicy.MEMORY_AND_DFS:
+            return (source.MEMORY_ONLY, source.DFS_ONLY)
+        raise ValueError(f"Unsupported Mooncake write policy: {self}")
+
+    @property
+    def replica_counts(self) -> tuple[int, int] | None:
+        """Return (replica_num, dfs_replica_num) for memory (L3) and DFS (L4).
+
+        None keeps the wheel's default PUT and its native ReplicateConfig.
+        """
+        if self is MooncakeWriteTargetPolicy.DEFAULT:
+            return None
+        sources = self.probe_sources
+        return (
+            int(MooncakeReadSourcePolicy.MEMORY_ONLY in sources),
+            int(MooncakeReadSourcePolicy.DFS_ONLY in sources),
+        )
+
+
 @dataclass
 class HiCacheStorageExtraInfo:
     prefix_keys: Optional[List[str]] = None
     extra_info: Optional[dict] = None
+    mooncake_write_policy: Optional[MooncakeWriteTargetPolicy] = None
 
 
 @dataclass(frozen=True)

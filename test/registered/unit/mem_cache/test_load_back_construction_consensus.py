@@ -305,7 +305,7 @@ def _rank(rank, world_size, port, results):
                 cache = _cache(cp[rank // 2], tp[rank % 2], components, reductions)
                 revalidated = []
 
-                def revalidate_load(transfers, _seen=revalidated):
+                def revalidate_load(transfers, req, _seen=revalidated):
                     _seen.append(1)
                     if has_layer_split_revalidation:
                         verdict = torch.ones(1, dtype=torch.int)
@@ -815,7 +815,7 @@ def _offload_completion_rank(rank, port, outputs):
         nodes = {
             node_id: types.SimpleNamespace(
                 id=node_id,
-                external_cache_stored=True,
+                external_cache_stored=False,
                 detached=False,
             )
             for node_id in (7, 8)
@@ -828,7 +828,7 @@ def _offload_completion_rank(rank, port, outputs):
             )
         )
 
-        def offload(transfers):
+        def offload(transfers, req=None):
             retries.extend(int(key) for transfer in transfers for key in transfer.keys)
             return True
 
@@ -850,10 +850,9 @@ def _offload_completion_rank(rank, port, outputs):
             pop_completed_offload=lambda: results.pop(0),
             offload=offload,
         )
-        wrapper.pending_offloads = [
-            (node_id, f"lock-{node_id}")
-            for node_id in (7, 8)
-        ]
+        wrapper.pending_offloads = []
+        wrapper.offload_nodes([7, 8])
+        retries.clear()
         cache.linker = wrapper
 
         cache.check_hicache_events()

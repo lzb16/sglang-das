@@ -6,12 +6,14 @@ import torch
 
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
+    HiCacheStorageExtraInfo,
+    MooncakeReadSourcePolicy,
+    MooncakeWriteTargetPolicy,
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -37,6 +39,12 @@ def _fake_mooncake_modules(fake_store_cls, replicate_config_cls):
     mooncake_store = types.ModuleType("mooncake.store")
     mooncake_store.MooncakeDistributedStore = fake_store_cls
     mooncake_store.ReplicateConfig = replicate_config_cls
+    class ExistOptions:
+        def __init__(self, prefetch_to_memory=False, read_policy=0):
+            self.prefetch_to_memory = prefetch_to_memory
+            self.read_policy = read_policy
+
+    mooncake_store.ExistOptions = ExistOptions
     return {
         "mooncake": mooncake,
         "mooncake.store": mooncake_store,
@@ -68,9 +76,12 @@ def _fake_pool_host_module():
 
 
 def _fake_host_pool_modules():
+    metrics_collector = types.ModuleType("sglang.srt.observability.metrics_collector")
+    metrics_collector.StorageMetrics = type("StorageMetrics", (), {})
     return {
         "sglang.srt.mem_cache.pool_host": _fake_pool_host_module(),
         "sglang.srt.mem_cache.pool_host.mla": _fake_pool_host_mla_module(),
+        "sglang.srt.observability.metrics_collector": metrics_collector,
     }
 
 
@@ -81,9 +92,17 @@ def _fake_store_class():
         def __init__(self):
             self.batch_put_calls = []
             self.batch_exist_calls = []
+            self.batch_exist_policies = []
             self.existing_keys = set()
+            self.dfs_keys = set()
             self.objects = {}
             type(self).instances.append(self)
+
+        def health_check(self):
+            return 0
+
+        def close(self):
+            pass
 
         def setup(self, *args, **kwargs):
             return 0
@@ -101,9 +120,15 @@ def _fake_store_class():
         def get(self, key):
             return self.objects.get(key)
 
-        def batch_is_exist(self, keys):
+        def batch_is_exist(self, keys, options=None):
             self.batch_exist_calls.append(list(keys))
-            return [1 if key in self.existing_keys else 0 for key in keys]
+            policy = 0 if options is None else options.read_policy
+            self.batch_exist_policies.append(policy)
+            present = (
+                self.existing_keys | self.dfs_keys
+                if policy == 0 else self.existing_keys if policy == 1 else self.dfs_keys
+            )
+            return [1 if key in present else 0 for key in keys]
 
         def batch_put_from(self, keys, ptrs, sizes, *args):
             self.batch_put_calls.append(
@@ -276,7 +301,7 @@ def _make_store(
     return store, fake_store_cls.instances[-1]
 
 
-class TestMooncakeGroupSemantics(CustomTestCase):
+class TestMooncakeGroupSemantics(unittest.TestCase):
     def test_group_id_detection_uses_class_attribute_without_instantiating(self):
         fake_store_cls = _fake_store_class()
         with patch.dict(
@@ -354,6 +379,42 @@ class TestMooncakeGroupSemantics(CustomTestCase):
 
         self.assertEqual(result, [True])
         self.assertEqual(fake_store.batch_put_calls[0]["args"], ())
+
+    def test_zero_copy_native_optional_config_and_timeout(self):
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            DFS_BATCH_PUT_TIMEOUT,
+        )
+
+        store, native = _make_store()
+        calls = []
+
+        def three_args(keys, ptrs, sizes):
+            calls.append((keys, ptrs, sizes))
+            return [DFS_BATCH_PUT_TIMEOUT]
+
+        native.batch_put_from = three_args
+        native.batch_put_from_multi_buffers = three_args
+        with patch.object(store, "_report_dfs_operation_timeout") as report:
+            for ptrs, sizes in (([1], [8]), ([[1, 2]], [[8, 8]])):
+                self.assertEqual(
+                    store._put_batch_zero_copy_impl(["key"], ptrs, sizes),
+                    [DFS_BATCH_PUT_TIMEOUT],
+                )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(report.call_count, 2)
+        report.assert_called_with("write", DFS_BATCH_PUT_TIMEOUT)
+
+        def four_args(keys, ptrs, sizes, config):
+            self.assertEqual(config.group_ids, ["group"])
+            return [0]
+
+        native.batch_put_from = four_args
+        native.batch_put_from_multi_buffers = four_args
+        for ptrs, sizes in (([1], [8]), ([[1, 2]], [[8, 8]])):
+            self.assertEqual(
+                store._put_batch_zero_copy_impl(["key"], ptrs, sizes, ["group"]),
+                [0],
+            )
 
     def test_mla_group_ids(self):
         store, fake_store = _make_store(is_mla_model=True)
@@ -543,6 +604,32 @@ class TestMooncakeGroupSemantics(CustomTestCase):
             ],
         )
 
+    def test_v2_buffer_metadata_shapes_and_mask_alignment(self):
+        with patch.dict("sys.modules", _fake_host_pool_modules()):
+            from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+                MooncakeStore,
+                _MultiBufferMeta,
+                _PoolBufferRequest,
+                _SingleBufferMeta,
+            )
+
+        store = MooncakeStore.__new__(MooncakeStore)
+        indices = torch.tensor([5, 6])
+        single = _PoolBufferRequest(FakeIndexerPool(), indices, ["a", "b"], 1, 0)
+        multi = _PoolBufferRequest(FakeMultiBufferPool(), indices, ["c", "d"], 1, 2)
+
+        flat = store._prepare_v2_buffers([single])
+        self.assertIsInstance(flat, _SingleBufferMeta)
+        self.assertEqual(flat.ptrs, [3005, 3006])
+        self.assertEqual(flat.sizes, [8, 8])
+
+        mixed = store._prepare_v2_buffers(
+            [single, multi], write_mask=[True, False, False, True]
+        )
+        self.assertIsInstance(mixed, _MultiBufferMeta)
+        self.assertEqual(mixed.ptrs, [[3005], [0], [0], [4060, 4061]])
+        self.assertEqual(mixed.sizes, [[8], [0], [0], [8, 16]])
+
     def test_v2_batches_reads_and_splits_results_by_pool(self):
         store, fake_store = _make_store(extra_backend_tag="tag", is_mla_model=True)
         store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
@@ -642,6 +729,265 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         self.assertEqual(fake_store.batch_exist_calls, [["page0__indexer"]])
         self.assertEqual(result.kv_hit_pages, 0)
         self.assertEqual(result.restorable_prefix_pages, [])
+
+    def _policy_store(self, existing_keys=()):
+        store, native = _make_store(extra_backend_tag="tag", is_mla_model=True)
+        store.register_mem_host_pool_v2(FakeIndexerPool(), PoolName.INDEXER)
+        native.existing_keys.update(existing_keys)
+        writes = []
+
+        def write(keys, ptrs, sizes, config):
+            writes.append(("explicit", list(keys), ptrs, sizes, config))
+            return [0] * len(keys)
+
+        def write_default(keys, ptrs, sizes, config):
+            writes.append(("default", list(keys), ptrs, sizes, config))
+            return [0] * len(keys)
+
+        native.batch_put_from_multi_buffers_with_policy = write
+        native.batch_put_from_multi_buffers = write_default
+        transfers = [
+            PoolTransfer(
+                name=PoolName.INDEXER,
+                keys=["page0", "page1"],
+                host_indices=torch.tensor([0, 1]),
+            )
+        ]
+        return store, transfers, writes
+
+    def _write_with_policy(self, store, transfers, policy):
+        with patch.dict("sys.modules", _fake_mooncake_modules(type(store.store), store._replicate_config_cls)):
+            return store.batch_set_v2(
+                transfers,
+                extra_info=HiCacheStorageExtraInfo(mooncake_write_policy=policy),
+            )
+
+    def test_policy_write_reuses_v2_layout_and_skips_existing_objects(self):
+        store, transfers, writes = self._policy_store({"tag_page0__indexer"})
+        pool = store.registered_pools[PoolName.INDEXER]
+        with patch.object(
+            pool, "get_page_buffer_meta", wraps=pool.get_page_buffer_meta
+        ) as meta:
+            result = self._write_with_policy(store, transfers, MooncakeWriteTargetPolicy.MEMORY_ONLY)
+        self.assertEqual(meta.call_args.args[0].tolist(), [1])
+        self.assertEqual(result[PoolName.INDEXER], [True, True])
+        self.assertEqual(
+            result.object_results,
+            {"tag_page0__indexer": 1, "tag_page1__indexer": 0},
+        )
+        self.assertEqual(len(writes), 1)
+        method, keys, ptrs, sizes, config = writes[0]
+        self.assertEqual(method, "explicit")
+        self.assertEqual((config.replica_num, config.dfs_replica_num), (1, 0))
+        self.assertEqual(keys, ["tag_page1__indexer"])
+        self.assertEqual((ptrs, sizes), ([[3001]], [[8]]))
+        self.assertEqual(config.group_ids, ["sglang-hicache:tag_page1"])
+        self.assertIsNone(getattr(config, "session_ids", None))
+
+        # A later operation on the same Client uses its own policy.
+        self._write_with_policy(store, transfers, MooncakeWriteTargetPolicy.DFS_ONLY)
+        self.assertEqual(writes[-1][1], ["tag_page0__indexer", "tag_page1__indexer"])
+        self.assertEqual((writes[-1][4].replica_num, writes[-1][4].dfs_replica_num), (0, 1))
+        self.assertEqual(writes[-1][4].group_ids, ["sglang-hicache:tag_page0", "sglang-hicache:tag_page1"])
+        self.assertIsNone(getattr(writes[-1][4], "session_ids", None))
+        self._write_with_policy(store, transfers, MooncakeWriteTargetPolicy.DFS_ONLY)
+        self.assertIsNone(getattr(writes[-1][4], "session_ids", None))
+
+    def test_invalid_precheck_does_not_disable_later_write(self):
+        store, transfers, writes = self._policy_store()
+        original = store.store.batch_is_exist
+        store.store.batch_is_exist = lambda keys, options: []
+        failed = self._write_with_policy(store, transfers, MooncakeWriteTargetPolicy.MEMORY_ONLY)
+        self.assertEqual(set(failed.object_results.values()), {-1})
+        self.assertEqual(writes, [])
+        store.store.batch_is_exist = original
+        result = self._write_with_policy(store, transfers, MooncakeWriteTargetPolicy.MEMORY_ONLY)
+        self.assertEqual(result[PoolName.INDEXER], [True, True])
+        self.assertEqual(len(writes), 1)
+
+    def test_policy_write_backfills_only_missing_target_tiers(self):
+        store, transfers, writes = self._policy_store({"tag_page0__indexer"})
+        native = store.store
+        native.dfs_keys.update({"tag_page0__indexer", "tag_page1__indexer"})
+
+        # L4 is complete for both keys, so neither needs a second write.
+        result = self._write_with_policy(store, transfers, MooncakeWriteTargetPolicy.DFS_ONLY)
+        self.assertEqual(result.object_results, {
+            "tag_page0__indexer": 1, "tag_page1__indexer": 1,
+        })
+        self.assertEqual(native.batch_exist_policies, [2])
+        self.assertEqual(writes, [])
+
+        # L3 is absent for page1, and a dual-tier write must reach native.
+        result = self._write_with_policy(store, transfers, MooncakeWriteTargetPolicy.MEMORY_AND_DFS)
+        self.assertEqual(result.object_results, {
+            "tag_page0__indexer": 1, "tag_page1__indexer": 0,
+        })
+        self.assertEqual(native.batch_exist_policies[-2:], [1, 2])
+        self.assertEqual(writes[-1][1], ["tag_page1__indexer"])
+        self.assertEqual((writes[-1][4].replica_num, writes[-1][4].dfs_replica_num), (1, 1))
+
+    def test_exist_native_argument_contract_and_chunking(self):
+        from sglang.srt.mem_cache.storage.mooncake_store import mooncake_store
+
+        store, native = _make_store()
+        calls = []
+
+        def keys_only(keys):
+            calls.append(list(keys))
+            return [0] * len(keys)
+
+        native.batch_is_exist = keys_only
+        with patch.object(mooncake_store, "_BATCH_EXIST_MAX_KEYS", 2):
+            self.assertEqual(store._batch_exist(["a", "b", "c"]), [0, 0, 0])
+            self.assertEqual(
+                store._existing_objects_with_policy(["a", "b", "c"], MooncakeWriteTargetPolicy.DEFAULT),
+                [0, 0, 0],
+            )
+        self.assertEqual(calls, [["a", "b"], ["c"], ["a", "b"], ["c"]])
+
+        calls.clear()
+
+        def strict_options(keys, options):
+            from mooncake.store import ExistOptions
+            self.assertIsInstance(options, ExistOptions)
+            self.assertFalse(options.prefetch_to_memory)
+            self.assertIs(type(options.read_policy), int)
+            calls.append((list(keys), options.read_policy))
+            return [1] * len(keys)
+
+        native.batch_is_exist = strict_options
+        with (
+            patch.object(mooncake_store, "_BATCH_EXIST_MAX_KEYS", 2),
+            patch.dict("sys.modules", _fake_mooncake_modules(type(native), store._replicate_config_cls)),
+        ):
+            self.assertEqual(
+                store._existing_objects_with_policy(["a", "b", "c"], MooncakeWriteTargetPolicy.MEMORY_AND_DFS),
+                [1, 1, 1],
+            )
+        self.assertEqual(calls, [
+            (["a", "b"], 1), (["c"], 1),
+            (["a", "b"], 2), (["c"], 2),
+        ])
+
+    def test_write_policy_ids_and_replica_counts(self):
+        policy = MooncakeWriteTargetPolicy
+        for target, value, counts in (
+            (policy.DEFAULT, 0, None),
+            (policy.MEMORY_ONLY, 1, (1, 0)),
+            (policy.DFS_ONLY, 2, (0, 1)),
+            (policy.MEMORY_AND_DFS, 3, (1, 1)),
+        ):
+            with self.subTest(target=target):
+                self.assertIs(type(target.value), int)
+                self.assertEqual(target.value, value)
+                self.assertEqual(target.replica_counts, counts)
+                self.assertNotEqual(target, value)
+
+    def test_policy_probes_keep_enums_until_the_native_call(self):
+        store, native = _make_store()
+        read = MooncakeReadSourcePolicy
+        write = MooncakeWriteTargetPolicy
+        for target, sources in (
+            (write.DEFAULT, [read.DEFAULT]),
+            (write.MEMORY_ONLY, [read.MEMORY_ONLY]),
+            (write.DFS_ONLY, [read.DFS_ONLY]),
+            (write.MEMORY_AND_DFS, [read.MEMORY_ONLY, read.DFS_ONLY]),
+        ):
+            with (
+                self.subTest(target=target),
+                patch.object(store, "_batch_exist", return_value=[1]) as probe,
+            ):
+                self.assertEqual(
+                    store._existing_objects_with_policy(["k"], target), [1]
+                )
+                self.assertEqual(
+                    [call.args[1] for call in probe.call_args_list], sources
+                )
+
+        for invalid in (0, 1, True, None, write.DFS_ONLY):
+            with (
+                self.subTest(invalid=invalid),
+                self.assertRaisesRegex(ValueError, "invalid Mooncake read policy"),
+            ):
+                store._batch_exist(["k"], invalid)
+        self.assertEqual(native.batch_exist_calls, [])
+
+    def test_dual_tier_probe_preserves_errors_and_skips_only_complete_keys(self):
+        store, transfers, writes = self._policy_store()
+        transfers[0].keys = ["a", "b", "c", "d", "e"]
+        transfers[0].host_indices = torch.arange(5)
+        with patch.object(
+            store, "_batch_exist", side_effect=[[1, 0, -7, 0, -8], [1, 1, 0, -9, -10]]
+        ):
+            result = self._write_with_policy(
+                store, transfers, MooncakeWriteTargetPolicy.MEMORY_AND_DFS
+            )
+        self.assertEqual(writes[0][1], ["tag_b__indexer"])
+        self.assertEqual(list(result.object_results.values()), [1, 0, -7, -9, -8])
+        self.assertEqual(result[PoolName.INDEXER], [True, True, False, False, False])
+
+    def test_policy_write_rejects_ambiguous_layout_before_probe(self):
+        store, transfers, writes = self._policy_store()
+        transfer = transfers[0]
+        transfer.keys = ["a", "a"]
+        with self.assertRaisesRegex(ValueError, "Duplicate Mooncake physical key"):
+            self._write_with_policy(store, transfers, MooncakeWriteTargetPolicy.DEFAULT)
+        transfer.keys = ["a", "b"]
+        store.registered_pools[PoolName.INDEXER].page_size = 2
+        transfer.host_indices = torch.arange(5)
+        with self.assertRaisesRegex(ValueError, "page indices"):
+            self._write_with_policy(store, transfers, MooncakeWriteTargetPolicy.DEFAULT)
+        self.assertEqual(store.store.batch_exist_calls, [])
+        self.assertEqual(writes, [])
+
+    def test_v2_rejects_truncated_native_results(self):
+        store, transfers, _ = self._policy_store()
+        with patch.object(store.store, "batch_get_into", create=True, return_value=[8]):
+            with self.assertRaisesRegex(RuntimeError, "GET result size mismatch"):
+                store.batch_get_v2(transfers)
+        with patch.object(store.store, "batch_put_from", return_value=[0]):
+            with self.assertRaisesRegex(RuntimeError, "PUT result size mismatch"):
+                store.batch_set_v2(transfers)
+        with patch.object(
+            store.store, "batch_put_from_multi_buffers", return_value=[0]
+        ):
+            with self.assertRaisesRegex(RuntimeError, "PUT result size mismatch"):
+                self._write_with_policy(
+                    store, transfers, MooncakeWriteTargetPolicy.DEFAULT
+                )
+
+    def test_policy_put_cannot_report_a_precheck_hit(self):
+        store, transfers, _ = self._policy_store()
+        with patch.object(
+            store.store, "batch_put_from_multi_buffers", return_value=[0, 1]
+        ), self.assertRaisesRegex(RuntimeError, "write result is unknown"):
+            self._write_with_policy(store, transfers, MooncakeWriteTargetPolicy.DEFAULT)
+
+    def test_policy_write_does_not_treat_probe_error_as_miss(self):
+        store, transfers, writes = self._policy_store()
+        store._batch_exist = lambda keys, options=None: [-1607] * len(keys)
+        failed = self._write_with_policy(
+            store, transfers, MooncakeWriteTargetPolicy.DFS_ONLY
+        )
+        self.assertEqual(set(failed.object_results.values()), {-1607})
+        self.assertEqual(writes, [])
+
+    def test_default_write_uses_native_default_mode(self):
+        store, transfers, writes = self._policy_store()
+        result = self._write_with_policy(store, transfers, MooncakeWriteTargetPolicy.DEFAULT)
+        self.assertEqual(result[PoolName.INDEXER], [True, True])
+        self.assertEqual(set(result.object_results.values()), {0})
+        self.assertEqual(writes[0][0], "default")
+        config = writes[0][4]
+        self.assertFalse(hasattr(config, "replica_num"))
+        self.assertFalse(hasattr(config, "dfs_replica_num"))
+        with self.assertRaises(ValueError):
+            self._write_with_policy(store, transfers, MooncakeReadSourcePolicy.DEFAULT)
+        with self.assertRaises(ValueError):
+            self._write_with_policy(store, transfers, 1)
+        with self.assertRaises(ValueError):
+            self._write_with_policy(store, transfers, (3, 4))
 
     def test_model_names_isolate_the_same_logical_key(self):
         store_a, fake_store_a = _make_store(

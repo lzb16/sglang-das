@@ -167,6 +167,10 @@ class MountInspectionTest(unittest.TestCase):
 
 
 class MountRootCompatibilityTest(unittest.TestCase):
+    def test_explicit_root_takes_precedence(self):
+        with patch.dict(os.environ, {"MOONCAKE_DFS_ROOT_DIR": "/legacy"}):
+            self.assertEqual(mount.resolve_mount_root("/explicit"), "/explicit")
+
     def test_new_root_takes_precedence_over_legacy_root(self):
         with patch.dict(
             os.environ,
@@ -271,12 +275,9 @@ class MountIpcProtocolTest(unittest.TestCase):
 
 class MountStateTest(unittest.TestCase):
     def service(self, success=2, failure=2):
-        service = mount.MountHealthService()
-        self.addCleanup(service.close)
-        service._config = dict(
-            CONFIG, success_threshold=success, failure_threshold=failure
+        return mount._MountPathHealth(
+            "/dfs/path", dict(CONFIG, success_threshold=success, failure_threshold=failure)
         )
-        return service
 
     def record(self, service, status):
         service._record_result(mount.MountCheckResult(status, "test result"))
@@ -601,6 +602,15 @@ class MountManagerIntegrationTest(unittest.TestCase):
 
 
 class HealthConfigCompatibilityTest(unittest.TestCase):
+    def test_read_settings_raises_on_invalid_probe_config(self):
+        for config in ([], {"failure_threshold": "invalid"}):
+            with self.subTest(config=config), self.assertRaisesRegex(
+                ValueError, "Mooncake DFS health"
+            ):
+                health.read_dfs_health_settings(
+                    {health.DFS_HEALTH_CONFIG_KEY: config}, server_args=None
+                )
+
     def test_ray_disables_mount_check_for_startup_and_runtime_storage(self):
         with patch.dict(os.environ, POSIX_DFS_ENV, clear=True):
             with mount.mount_service_environment(SimpleNamespace(endpoint="unused")):
@@ -840,6 +850,38 @@ class GlobalServiceTest(unittest.TestCase):
             self.assertEqual(states[0], True)
             self.assertTrue(all(states))
 
+    def test_one_probe_per_path_and_independent_results(self):
+        service = mount.MountHealthService()
+        self.addCleanup(service.close)
+        present = mount.MountCheckResult(mount.PRESENT, "test")
+        missing = mount.MountCheckResult(mount.MISSING, "test")
+        with patch.object(mount, "check_mount_once", side_effect=[present, missing]) as probe:
+            service.start()
+            a = mount.MountHealthSubscriber(
+                service.endpoint, "/dfs/a", CONFIG, lambda _: None
+            )
+            same_a = mount.MountHealthSubscriber(
+                service.endpoint, "//dfs/a/", CONFIG, lambda _: None
+            )
+            b = mount.MountHealthSubscriber(
+                service.endpoint, "/dfs/b", CONFIG, lambda _: None
+            )
+            self.assertTrue(a._fetch())
+            self.assertFalse(b._fetch())
+            self.assertTrue(same_a._fetch())
+            self.assertEqual([call.args[0] for call in probe.call_args_list],
+                             ["/dfs/a", "/dfs/b"])
+
+    def test_cakebox_does_not_need_legacy_backend_descriptor(self):
+        with patch.dict(os.environ, {"MOONCAKE_DFS_FS_ADAPTER": "posix"}, clear=True):
+            service = mount.start_mount_service(_launcher_args(
+                enable_hierarchical_cache=False,
+                enable_unified_cache_external_linker=True,
+                unified_cache_external_linker_backend="cakebox",
+            ))
+            self.assertIsNotNone(service)
+            self.addCleanup(service.close)
+
     def test_configuration_mismatch_is_reported(self):
         service = mount.MountHealthService()
         self.addCleanup(service.close)
@@ -854,9 +896,10 @@ class GlobalServiceTest(unittest.TestCase):
             )
             self.assertTrue(one._fetch())
             two = mount.MountHealthSubscriber(
-                service.endpoint, "/other/path", CONFIG, lambda _: None
+                service.endpoint, "/dfs/path", dict(CONFIG, success_threshold=3),
+                lambda _: None,
             )
-            with self.assertRaisesRegex(ValueError, "share a root"):
+            with self.assertRaisesRegex(ValueError, "share health settings"):
                 two._fetch()
 
     def test_disabled_launcher_never_creates_service(self):

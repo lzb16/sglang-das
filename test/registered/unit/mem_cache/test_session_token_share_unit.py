@@ -32,6 +32,7 @@ def _recv(rid, input_ids, max_new_tokens=8):
             id="s", rid=None, offset=None, replace=False, drop_previous_output=False
         ),
         sampling_params=SamplingParams(max_new_tokens=max_new_tokens),
+        business_params={},
         lora_id=None,
         custom_logit_processor=None,
         stream=False,
@@ -77,6 +78,19 @@ class TestSessionTokenShare(CustomTestCase):
         req._refresh_fill_ids()
         req.output_ids.extend(output[baked:])
         self.session.finish_req(req)
+
+    def test_new_turn_uses_its_own_business_params(self):
+        first = _recv("r1", [1])
+        first.business_params = {"appid": "a"}
+        r1 = self.session.create_req(first, tokenizer=None, vocab_size=VOCAB)
+        self._decode_and_finish(r1, [2])
+        second = _recv("r2", [3])
+        second.business_params = {"appid": "b"}
+        r2 = self.session.create_req(second, tokenizer=None, vocab_size=VOCAB)
+        self.assertEqual(r1.business_params, {"appid": "a"})
+        self.assertEqual(r2.business_params, {"appid": "b"})
+        self.assertIs(r1.business_params, first.business_params)
+        self.assertIs(r2.business_params, second.business_params)
 
     def test_normal_multi_turn_share_and_carry(self):
         in1, out1 = list(range(100, 110)), [1, 2, 3]

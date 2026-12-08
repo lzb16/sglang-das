@@ -31,6 +31,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     InitLoadBackParams,
     InsertParams,
+    InsertResult,
     MatchPrefixParams,
     MatchResult,
     zero_match_result,
@@ -51,6 +52,7 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.cache_action import (
+    BackupKV,
     FreeComponentDeviceSlot,
     FreeComponentHostSlot,
     FreeDeviceKV,
@@ -74,6 +76,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     DropSubtreeNoHostResult,
     EvictDeviceLeafResult,
     EvictDeviceNextNodeResult,
+    InsertStepResult,
 )
 from sglang.srt.mem_cache.unified_radix_cache import (
     COMPONENT_REGISTRY,
@@ -6433,6 +6436,7 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
 
     def test_apply_cache_action_routes_replace_write_through(self):
         cache = mock.MagicMock()
+        cache.linker = None
         action = ReplaceWriteThroughOnNodeSplit(
             ack_id=7, old_node_id=2, new_node_id=3, new_child_node_id=2
         )
@@ -6598,17 +6602,56 @@ class TestUnifiedRadixCacheActionRouting(CustomTestCase):
             UnifiedRadixCache._apply_cache_action(cache, object())
 
     def test_apply_cache_actions_applies_each_in_order(self):
-        cache = mock.MagicMock()
+        cache = object.__new__(UnifiedRadixCache)
+        cache._apply_cache_action = mock.Mock()
         first = ReplaceWriteThroughOnNodeSplit(
             ack_id=1, old_node_id=1, new_node_id=2, new_child_node_id=1
         )
         second = ReplaceWriteThroughOnNodeSplit(
             ack_id=2, old_node_id=3, new_node_id=4, new_child_node_id=3
         )
-        UnifiedRadixCache._apply_cache_actions(cache, [first, second])
+        cache._apply_cache_actions([first, second])
         cache._apply_cache_action.assert_has_calls(
-            [mock.call(first), mock.call(second)]
+            [mock.call(first, req=None), mock.call(second, req=None)]
         )
+
+    def test_backup_without_linker_uses_hicache_with_request(self):
+        cache = object.__new__(UnifiedRadixCache)
+        cache.linker = None
+        cache._execute_and_commit_kv_backup = mock.Mock()
+        action = BackupKV([7])
+        cache._apply_cache_actions([action], req=mock.Mock())
+        cache._execute_and_commit_kv_backup.assert_called_once_with(action)
+
+    def test_request_insert_routes_backup_before_resuming_walk(self):
+        cache = object.__new__(UnifiedRadixCache)
+        cache.disable = False
+        order = mock.Mock()
+        cache.tree_core = order.tree
+        cache.tree_core.has_ongoing_insert.return_value = False
+        cache.linker = order.linker
+        cache.token_to_kv_pool_allocator = order.allocator
+        indices = torch.tensor([1])
+        free = FreeDeviceKV([indices])
+        actions = [free, BackupKV([7])]
+        result = InsertResult(prefix_len=4)
+        cache.tree_core.begin_insert.return_value = InsertStepResult(actions=actions)
+        cache.tree_core.resume_insert.return_value = InsertStepResult(
+            actions=[], result=result
+        )
+        cache.tree_core.end_insert.return_value = []
+        req = mock.Mock(rid="req-a", business_params={"appid": "a"})
+
+        self.assertIs(cache.insert(InsertParams(), req=req), result)
+        order.assert_has_calls(
+            [
+                mock.call.allocator.free_segment(indices, start_pos=0),
+                mock.call.linker.offload_nodes([7], req=req),
+                mock.call.tree.resume_insert(),
+                mock.call.tree.end_insert(),
+            ]
+        )
+        self.assertEqual(actions, [])
 
     def test_chained_replace_write_through_requires_list_order(self):
         # A pending node split twice in one walk emits two chained Replaces:

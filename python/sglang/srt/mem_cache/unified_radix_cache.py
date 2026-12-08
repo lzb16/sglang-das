@@ -682,7 +682,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def is_chunk_cache(self) -> bool:
         return self.disable
 
-    def insert(self, params: InsertParams) -> InsertResult:
+    def insert(self, params: InsertParams, req: Req | None = None) -> InsertResult:
         if self.disable:
             return InsertResult(prefix_len=0)
         # Fail fast on re-entrancy without touching the in-flight walk.
@@ -691,7 +691,7 @@ class UnifiedRadixCache(BasePrefixCache):
         try:
             step = self.tree_core.begin_insert(params)
             while True:
-                self._apply_cache_actions(step.actions)
+                self._apply_cache_actions(step.actions, req=req)
                 if step.result is not None:
                     # Walk actions flow through the steps; the result is action-free.
                     assert not step.result.cache_actions
@@ -699,7 +699,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 step = self.tree_core.resume_insert()
         finally:
             # Drain still-pending actions so frees reach the allocator on abort.
-            self._apply_cache_actions(self.tree_core.end_insert())
+            self._apply_cache_actions(self.tree_core.end_insert(), req=req)
 
     def evict(self, params: EvictParams) -> EvictResult:
         if self.disable:
@@ -971,7 +971,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
             insert_params.key = radix_key
             insert_params.value = values
-            result = self.insert(insert_params)
+            result = self.insert(insert_params, req=req)
 
             # Free unaligned tail (+ deferred truncation tail)
             segments = [(kv_indices[page_aligned_len:], page_aligned_len)]
@@ -1070,7 +1070,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         insert_params.key = radix_key
         insert_params.value = values
-        result = self.insert(insert_params)
+        result = self.insert(insert_params, req=req)
 
         # Repoint by full-attention residency. DSV4 prompt donation deliberately
         # creates a full-only leaf whose SWA component is a tombstone.
@@ -1138,17 +1138,21 @@ class UnifiedRadixCache(BasePrefixCache):
     # ---- Internal Helpers ----
 
     def _apply_cache_actions(
-        self, actions: list[CacheAction | ComponentAction]
+        self,
+        actions: list[CacheAction | ComponentAction],
+        req: Req | None = None,
     ) -> None:
         # Apply and consume one at a time: a spent list cannot be double-applied.
         actions.reverse()
         try:
             while actions:
-                self._apply_cache_action(actions.pop())
+                self._apply_cache_action(actions.pop(), req=req)
         finally:
             actions.reverse()
 
-    def _apply_cache_action(self, action: CacheAction | ComponentAction) -> None:
+    def _apply_cache_action(
+        self, action: CacheAction | ComponentAction, req: Req | None = None
+    ) -> None:
         # Component actions route to their component class; the rest are
         # cache-owned and handled here by type.
         if isinstance(action, ComponentAction):
@@ -1165,7 +1169,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.token_to_kv_pool_allocator.free_segment(indices, start_pos=0)
         elif isinstance(action, BackupKV):
             if self.linker is not None:
-                self.linker.offload_nodes(action.node_ids)
+                self.linker.offload_nodes(action.node_ids, req=req)
             else:
                 self._execute_and_commit_kv_backup(action)
         else:

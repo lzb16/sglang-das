@@ -1,7 +1,7 @@
 """Direct L3 support for :class:`UnifiedRadixCache`.
 
 Links the cache's device pools straight to an external KV store, with no host
-tier in between. Self-contained: this module owns both halves of the contract.
+tier in between.
 
 * :class:`DevicePoolEntry` / :class:`DevicePoolGroup` -- the shared zero-copy
   view over device pools used by direct-linker backends.
@@ -334,14 +334,18 @@ class ExternalLinkerLoadError(RuntimeError):
 
 
 class UnifiedCacheLinker(ABC):
-    """External KV store reached directly from the device pools."""
+    """External KV store reached directly from the device pools.
+
+    Req is borrowed for synchronous calls only. Backends must snapshot any
+    fields needed by queued work before returning.
+    """
 
     layer_done_counter: object
     # Opt in only when every rank's lookup returns an ascending dense prefix.
     lookup_has_dense_prefix = False
 
     @abstractmethod
-    def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
+    def lookup(self, req: Req, transfers: list[PoolTransfer]) -> list[int]:
         """Return every prefix length (in pages) that is fully restorable.
 
         A length is included only when *all* pools satisfy their hit policy at
@@ -355,7 +359,7 @@ class UnifiedCacheLinker(ABC):
         """
 
     @abstractmethod
-    def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
+    def load(self, req: Req, transfers: list[PoolTransfer]) -> bool:
         """Queue a load into the given device indices.
 
         The transfer is executed by the next ``start_layer_wise_loading`` call,
@@ -376,7 +380,7 @@ class UnifiedCacheLinker(ABC):
     def disable_waiting_queue_prefetch(self) -> None:
         """Turn waiting-queue host prefetch off before any job is submitted."""
 
-    def prepare_load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
+    def prepare_load(self, req: Req, transfers: list[PoolTransfer]) -> bool:
         """Prepare a normal load while it can still degrade to a cache miss."""
         return False
 
@@ -429,7 +433,9 @@ class UnifiedCacheLinker(ABC):
         return False
 
     @abstractmethod
-    def offload(self, transfers: list[PoolTransfer]) -> bool:
+    def offload(
+        self, transfers: list[PoolTransfer], req: Req | None = None
+    ) -> bool:
         """Queue every transfer for atomic persistence."""
 
     @abstractmethod
@@ -470,12 +476,6 @@ class PreparedHostPrefetch(NamedTuple):
     cancelled: threading.Event
 
 
-class _PendingOffload(NamedTuple):
-    lock_node_id: NodeId
-    lock_params: DecLockRefParams
-    publish_node_ids: list[NodeId]
-
-
 class UnifiedCacheLinkerWrapper:
     """Drives an external KV store on behalf of one :class:`UnifiedRadixCache`."""
 
@@ -485,16 +485,25 @@ class UnifiedCacheLinkerWrapper:
         server_args: ServerArgs,
         params: CacheInitParams,
     ):
-        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
-            MooncakeDirectLinker,
-        )
-
         self.cache = cache
-        self.cache_linker: UnifiedCacheLinker = MooncakeDirectLinker(
-            server_args,
-            params,
-            components=set(cache.components),
-        )
+        if getattr(server_args, "unified_cache_external_linker_backend", None) == "cakebox":
+            from sglang.srt.mem_cache.storage.cakebox_store.cakebox_direct_linker import (
+                CakeBoxDirectLinker,
+            )
+
+            self.cache_linker = CakeBoxDirectLinker(
+                server_args, params, components=set(cache.components)
+            )
+        else:
+            from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+                MooncakeDirectLinker,
+            )
+
+            self.cache_linker = MooncakeDirectLinker(
+                server_args,
+                params,
+                components=set(cache.components),
+            )
         self._waiting_queue_prefetch_enabled = (
             self.cache_linker.waiting_queue_prefetch_enabled()
         )
@@ -832,7 +841,7 @@ class UnifiedCacheLinkerWrapper:
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
         if known_hit_len is None:
             hit_pages = self._sync_restorable_prefix(
-                self.cache_linker.lookup(req.rid, lookup_transfers),
+                self.cache_linker.lookup(req, lookup_transfers),
                 num_pages=len(tail_hashes),
                 device_hit_pages=0,
             )
@@ -959,7 +968,7 @@ class UnifiedCacheLinkerWrapper:
         if prepare_session:
             try:
                 prepared = self.cache_linker.prepare_load(
-                    req.rid, [transfer for _, transfer in component_transfers]
+                    req, [transfer for _, transfer in component_transfers]
                 )
             except BaseException:
                 logger.warning(
@@ -1171,18 +1180,24 @@ class UnifiedCacheLinkerWrapper:
         # then fail the async layer-wise session fatally. Re-check existence
         # here so the request degrades to a plain cache miss instead.
         revalidate = getattr(self.cache_linker, "revalidate_load", None)
-        if (
-            not prepared_for_load
-            and revalidate is not None
-            and not revalidate([transfer for _, transfer in component_transfers])
-        ):
-            self._update_load(
-                ExternalLinkerLoadPhase.ABORT,
-                req,
-                component_transfers,
-                prefix_len,
-            )
-            return empty_indices, req.last_node
+        if not prepared_for_load and revalidate is not None:
+            revalidation_error = None
+            try:
+                valid = revalidate(
+                    [transfer for _, transfer in component_transfers], req=req
+                )
+            except BaseException as error:
+                valid = False
+                revalidation_error = error
+            if not valid:
+                self._abort_disagreed_load(
+                    req,
+                    component_transfers,
+                    prefix_len,
+                    cancel_prefetch=False,
+                    pending=revalidation_error,
+                )
+                return empty_indices, req.last_node
 
         full_transfer = component_transfers[0][1]
         assert full_transfer.name == PoolName.KV
@@ -1204,7 +1219,7 @@ class UnifiedCacheLinkerWrapper:
             # itself and a failed load's detach walk is a no-op.
             try:
                 self._queue_load(
-                    req.rid, req.last_node, prepared_transfers, anchor=req.last_node
+                    req, req.last_node, prepared_transfers, anchor=req.last_node
                 )
             except BaseException:
                 self._update_load(
@@ -1285,7 +1300,7 @@ class UnifiedCacheLinkerWrapper:
             node_id = insert_result.last_device_node
             lock_params = self.cache.inc_lock_ref(node_id).to_dec_params()
             try:
-                queued = self.cache_linker.load(req.rid, load_transfers)
+                queued = self.cache_linker.load(req, load_transfers)
             except BaseException:
                 self.cache.dec_lock_ref(node_id, lock_params)
                 raise
@@ -1302,18 +1317,19 @@ class UnifiedCacheLinkerWrapper:
 
     def _queue_load(
         self,
-        rid: str,
+        req: Req,
         node_id: NodeId,
         transfers: list[PoolTransfer],
         anchor: NodeId,
     ) -> None:
+        rid = req.rid
         if not transfers:
             self.cache_linker.abort_prepared_load(rid)
             return
         assert rid not in self.pending_loads
         lock_params = self.cache.inc_lock_ref(node_id).to_dec_params()
         try:
-            queued = self.cache_linker.load(rid, transfers)
+            queued = self.cache_linker.load(req, transfers)
         except BaseException:
             self.cache_linker.abort_prepared_load(rid)
             self.cache.dec_lock_ref(node_id, lock_params)
@@ -1425,13 +1441,13 @@ class UnifiedCacheLinkerWrapper:
 
     # ---- offload: device -> remote, driven by the write-through chain ----
 
-    def offload_nodes(self, node_ids: Sequence[NodeId]) -> None:
+    def offload_nodes(self, node_ids: Sequence[NodeId], req: Req | None = None) -> None:
         """Persist a write-through chain, skipping nodes already in the store."""
         for node_id in node_ids:
             if not self.cache.resolve_node_handle(node_id).external_cache_stored:
-                self._offload_node(node_id)
+                self._offload_node(node_id, req=req)
 
-    def _offload_node(self, node_id: NodeId) -> None:
+    def _offload_node(self, node_id: NodeId, req: Req | None = None) -> None:
         if self.grouped_storage:
             self._offload_grouped_node(node_id)
             return
@@ -1447,7 +1463,7 @@ class UnifiedCacheLinkerWrapper:
 
         lock_params = cache.inc_lock_ref(node_id).to_dec_params()
         try:
-            queued = self.cache_linker.offload(transfers)
+            queued = self.cache_linker.offload(transfers, req=req)
         except BaseException:
             cache.dec_lock_ref(node_id, lock_params)
             raise

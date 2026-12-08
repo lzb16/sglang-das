@@ -12,7 +12,7 @@ import uuid
 import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Tuple, TypeAlias, cast
 
 import requests
 import torch
@@ -22,6 +22,8 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorage,
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
+    MooncakeReadSourcePolicy,
+    MooncakeWriteTargetPolicy,
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
@@ -36,6 +38,9 @@ from sglang.srt.mem_cache.storage.mooncake_store.compat import (
 from sglang.srt.observability.metrics_collector import StorageMetrics
 from sglang.srt.runtime_context import get_server_args
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import DfsHealthConfig
 
 DEFAULT_LOCAL_BUFFER_SIZE = int(
     __import__("os").environ.get(
@@ -104,6 +109,17 @@ def _parse_global_segment_size(value) -> int:
     return int(value)
 
 
+def _device_for_rank(device_name, tp_rank):
+    if device_name and device_name.strip().startswith("{"):
+        try:
+            devices = json.loads(device_name)
+            device_name = devices.get(str(tp_rank), "") if tp_rank is not None else ""
+        except (json.JSONDecodeError, AttributeError):
+            logger.warning("Failed to parse device_name as JSON: %s", device_name)
+            device_name = ""
+    return device_name
+
+
 def _normalize_tenant_id(value) -> str:
     if value is None:
         return DEFAULT_TENANT_ID
@@ -151,6 +167,7 @@ class MooncakeStoreConfig:
     enable_ssd_offload: bool = False
     ssd_offload_path: Optional[str] = None
     tenant_id: str = DEFAULT_TENANT_ID
+    local_buffer_size: int = DEFAULT_LOCAL_BUFFER_SIZE
 
     @staticmethod
     def from_file() -> "MooncakeStoreConfig":
@@ -348,7 +365,6 @@ class MooncakeBaseStore:
         ):
             config = MooncakeStoreConfig.load_from_extra_config(extra_config)
             logger.info("Mooncake Configuration loaded from extra_config successfully.")
-
         elif envs.SGLANG_HICACHE_MOONCAKE_CONFIG_PATH.is_set():
             config = MooncakeStoreConfig.from_file()
             logger.info("Mooncake Configuration loaded from file successfully.")
@@ -378,6 +394,62 @@ class MooncakeBaseStore:
             raise RuntimeError(
                 f"Failed to register buffer to Mooncake Store, error code: {ret_code}"
             )
+
+
+class _PoolBufferRequest(NamedTuple):
+    """Map one host pool's logical pages to a slice of the Mooncake batch.
+
+    host_indices contains page_size host slots per logical page. Each page
+    expands to key_multiplier consecutive physical keys in key_strs, e.g.
+    separate K and V keys. key_strs[i] occupies batch position start + i.
+    """
+
+    host_pool: HostKVCache
+    host_indices: torch.Tensor
+    key_strs: list[str]
+    key_multiplier: int
+    start: int  # Offset in the batch's physical key list.
+
+
+class _SingleBufferMeta(NamedTuple):
+    """One contiguous host memory region per Mooncake physical key.
+
+    ptrs[i] is the starting address for key i. sizes[i] is its length in bytes.
+    PUT reads from that region and GET writes into it.
+    """
+
+    ptrs: list[int]
+    sizes: list[int]
+
+
+class _MultiBufferMeta(NamedTuple):
+    """One or more host memory regions per Mooncake physical key.
+
+    ptrs[i][j] and sizes[i][j] describe the address and byte count of segment
+    j of key i. For example, sizes=[[8], [8, 16]] describes two keys. The
+    second key spans two regions holding 24 bytes in total.
+    """
+
+    ptrs: list[list[int]]
+    sizes: list[list[int]]
+
+
+# Buffer metadata describes registered memory. The host pool owns the KV data.
+_BufferMeta: TypeAlias = _SingleBufferMeta | _MultiBufferMeta
+# Before batch normalization, an address or byte count may be scalar or per-segment.
+_BufferValue: TypeAlias = int | Sequence[int]
+
+
+class _BatchSetResult(dict):
+    """Per-pool page results plus one status per physical key.
+
+    1 means already present, 0 means PUT returned success, negatives are errors.
+    An asynchronous DFS PUT does not confirm final persistence.
+    """
+
+    def __init__(self, pools: dict, object_results: dict[str, int]):
+        super().__init__(pools)
+        self.object_results = object_results
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
@@ -433,7 +505,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         mem_pool: HostKVCache = None,
         enable_client_http_server: Optional[bool] = None,
         enable_dfs_prefetch: Optional[bool] = None,
-        dfs_health_config: Optional[dict[str, int]] = None,
+        dfs_health_config: Optional["DfsHealthConfig | dict[str, Any]"] = None,
     ):
         MooncakeBaseStore.__init__(self)
         self._dfs_health_manager = None
@@ -451,8 +523,20 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if storage_config
                 else None
             )
-            if dfs_health_config is None and extra_config:
-                dfs_health_config = extra_config.get("_mooncake_dfs_health_config")
+            try:
+                server_args = get_server_args()
+            except ValueError:
+                server_args = None
+            legacy_distributed_dfs = (
+                os.environ.get("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR")
+                == "distributed_storage_backend"
+            )
+            dfs_health_settings = self._prepare_dfs_health_settings(
+                extra_config,
+                server_args,
+                dfs_health_config,
+                legacy_distributed_dfs,
+            )
             if enable_client_http_server is None:
                 enable_client_http_server = bool(
                     getattr(storage_config, "enable_storage_metrics", False)
@@ -500,24 +584,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if self.config.check_server:
                 self.check_server()
 
-            # Handle JSON device_name configuration
-            device_name = self.config.device_name
-            if device_name and device_name.strip().startswith("{"):
-                try:
-                    device_config = json.loads(device_name)
-                    if storage_config and hasattr(storage_config, "tp_rank"):
-                        tp_rank = storage_config.tp_rank
-                        # Try both integer and string keys since JSON parsing may convert keys
-                        device_name = device_config.get(tp_rank, "")
-                        if not device_name:
-                            device_name = device_config.get(str(tp_rank), "")
-                    else:
-                        device_name = ""
-                except (json.JSONDecodeError, AttributeError):
-                    logger.warning(
-                        f"Failed to parse device_name as JSON: {device_name}"
-                    )
-                    device_name = ""
+            device_name = _device_for_rank(
+                self.config.device_name,
+                getattr(storage_config, "tp_rank", None),
+            )
             if self.config.standalone_storage:
                 if not isinstance(mem_pool.allocator, MooncakeHostTensorAllocator):
                     raise RuntimeError(
@@ -528,7 +598,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 required_bytes = self._standalone_required_bytes(mem_pool)
                 ret_code = self.store.setup_dummy(
                     required_bytes,
-                    DEFAULT_LOCAL_BUFFER_SIZE,  # Zero copy interface does not need local buffer
+                    self.config.local_buffer_size,  # Zero copy does not need local buffer
                     self.config.client_server_address,
                 )
             else:
@@ -583,7 +653,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         client_hostname,
                         self.config.metadata_server,
                         per_rank_global_segment_size,
-                        DEFAULT_LOCAL_BUFFER_SIZE,
+                        self.config.local_buffer_size,
                         self.config.protocol,
                         device_name,
                         self.config.master_server_address,
@@ -595,125 +665,29 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 raise RuntimeError(
                     f"Failed to setup Mooncake store, error code: {ret_code}"
                 )
-            try:
-                service_endpoint = _get_service_endpoint(get_server_args())
-            except (TypeError, ValueError) as exc:
-                # Standalone storage users may not have a serving runtime.
-                # Identity discovery must not prevent cache I/O.
-                logger.warning(
-                    "Cannot identify SGLang service for Mooncake metrics: %s", exc
+            coordinate_health_policy = (
+                dfs_health_settings is not None
+                and storage_config is not None
+                and torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+                and (
+                    getattr(storage_config, "tp_size", 1) > 1
+                    or getattr(storage_config, "attn_cp_size", 1) > 1
+                    or getattr(storage_config, "pp_size", 1) > 1
                 )
-                service_endpoint = None
-            if service_endpoint is not None:
-                set_service_endpoint = getattr(self.store, "set_service_endpoint", None)
-                if not callable(set_service_endpoint):
-                    logger.warning(
-                        "Mooncake Master service metrics are disabled: rebuild/install "
-                        "Mooncake with set_service_endpoint support."
-                    )
-                elif set_service_endpoint(service_endpoint) != 0:
-                    logger.warning(
-                        "Failed to register Mooncake Master service metrics for %s; "
-                        "continuing cache initialization. A shared client daemon "
-                        "retains its original endpoint; use separate daemons per "
-                        "service for correct metric attribution.",
-                        service_endpoint,
-                    )
-                else:
-                    logger.info(
-                        "Mooncake Master service metrics endpoint: %s", service_endpoint
-                    )
-                if enable_client_http_server and not self.config.standalone_storage:
-                    from sglang.srt.observability.mooncake_client_metrics import (
-                        start_client_metrics_reporter,
-                    )
-
-                    rank = (
-                        torch.distributed.get_rank()
-                        if torch.distributed.is_initialized()
-                        else 0
-                    )
-                    self._client_metrics_reporter = start_client_metrics_reporter(
-                        self.store, get_server_args(), service_endpoint, rank
-                    )
-                    if self._client_metrics_reporter is not None:
-                        weakref.finalize(self, self._client_metrics_reporter.close)
-            logger.info("Mooncake store setup successfully.")
-
-            distributed_dfs = (
-                os.environ.get("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR")
-                == "distributed_storage_backend"
             )
-            if distributed_dfs and not supports_feature(self.store, "dfs_health"):
-                logger.warning(
-                    "Mooncake package lacks DFS health/policy APIs; preserving its "
-                    "legacy DFS behavior without SGLang health-based failover."
-                )
-            elif distributed_dfs:
-                from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import (
-                    MooncakeDfsHealthManager,
-                    inject_dfs_health_config,
-                    resolve_dfs_health_config,
-                )
-                from sglang.srt.mem_cache.storage.mooncake_store.dfs_mount_health import (
-                    mount_check_enabled,
-                    resolve_mount_root,
-                    standalone_mount_endpoint,
-                )
-
-                try:
-                    args = get_server_args()
-                except ValueError:
-                    args = None
-                # Resolve at the common storage entry point so startup,
-                # runtime attachment and direct/decode offload agree.
-                resolved_config = inject_dfs_health_config(extra_config, args)
-                dfs_health_config = resolve_dfs_health_config(
-                    dfs_health_config
-                    if dfs_health_config is not None
-                    else resolved_config["_mooncake_dfs_health_config"],
-                    server_args=args,
-                )
-                mount_options = (extra_config or {}).get("_mooncake_dfs_mount_check")
-                if mount_options is None:
-                    mount_options = resolved_config["_mooncake_dfs_mount_check"]
-                mount_root = None
-                mount_endpoint = None
-                if mount_check_enabled(mount_options["disabled"]):
-                    mount_root = resolve_mount_root()
-                if mount_root is not None:
-                    mount_endpoint = mount_options.get("endpoint")
-                    if not mount_endpoint:
-                        if (
-                            torch.distributed.is_available()
-                            and torch.distributed.is_initialized()
-                            and torch.distributed.get_world_size() > 1
-                        ):
-                            logger.warning(
-                                "No launcher-local DFS mount service is available; "
-                                "using a process-local service for this storage instance"
-                            )
-                        mount_endpoint = standalone_mount_endpoint()
-
-                # Constructor installs fail-closed read/write policy before
-                # warmup. No setup parameter is used for the initial policy.
-                coordinate_health_policy = (
-                    storage_config is not None
-                    and torch.distributed.is_available()
-                    and torch.distributed.is_initialized()
-                    and (
-                        getattr(storage_config, "tp_size", 1) > 1
-                        or getattr(storage_config, "attn_cp_size", 1) > 1
-                        or getattr(storage_config, "pp_size", 1) > 1
-                    )
-                )
-                self._dfs_health_manager = MooncakeDfsHealthManager(
-                    self.store,
-                    dfs_health_config,
-                    defer_policy_application=coordinate_health_policy,
-                    mount_root=mount_root,
-                    mount_endpoint=mount_endpoint,
-                )
+            self._register_service_metrics(
+                server_args,
+                report_client_metrics=(
+                    enable_client_http_server and not self.config.standalone_storage
+                ),
+            )
+            logger.info("Mooncake store setup successfully.")
+            self._init_dfs_health_manager(
+                dfs_health_settings,
+                coordinate_health_policy=coordinate_health_policy,
+                legacy_distributed_dfs=legacy_distributed_dfs,
+            )
 
             self.local_rank = (
                 storage_config.tp_rank if storage_config is not None else 0
@@ -779,6 +753,145 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             logger.error("An error occurred while loading the configuration: %s", exc)
             raise
 
+    def _register_service_metrics(self, server_args, report_client_metrics=False):
+        try:
+            if server_args is None:
+                raise ValueError("SGLang server arguments are unavailable")
+            service_endpoint = _get_service_endpoint(server_args)
+        except (TypeError, ValueError) as exc:
+            # Standalone storage users may not have a serving runtime.
+            # Identity discovery must not prevent cache I/O.
+            logger.warning(
+                "Cannot identify SGLang service for Mooncake metrics: %s", exc
+            )
+            service_endpoint = None
+        if service_endpoint is not None:
+            set_service_endpoint = getattr(self.store, "set_service_endpoint", None)
+            if not callable(set_service_endpoint):
+                logger.warning(
+                    "Mooncake Master service metrics are disabled: rebuild/install "
+                    "Mooncake with set_service_endpoint support."
+                )
+            elif set_service_endpoint(service_endpoint) != 0:
+                logger.warning(
+                    "Failed to register Mooncake Master service metrics for %s; "
+                    "continuing cache initialization. A shared client daemon "
+                    "retains its original endpoint; use separate daemons per "
+                    "service for correct metric attribution.",
+                    service_endpoint,
+                )
+            else:
+                logger.info(
+                    "Mooncake Master service metrics endpoint: %s", service_endpoint
+                )
+            if report_client_metrics:
+                from sglang.srt.observability.mooncake_client_metrics import (
+                    start_client_metrics_reporter,
+                )
+
+                rank = (
+                    torch.distributed.get_rank()
+                    if torch.distributed.is_initialized()
+                    else 0
+                )
+                self._client_metrics_reporter = start_client_metrics_reporter(
+                    self.store, server_args, service_endpoint, rank
+                )
+                if self._client_metrics_reporter is not None:
+                    weakref.finalize(self, self._client_metrics_reporter.close)
+
+    def _prepare_dfs_health_settings(
+        self, extra_config, server_args, dfs_health_config, legacy_distributed_dfs
+    ):
+        if not supports_feature(self.store, "dfs_health") or not (
+            legacy_distributed_dfs
+            or callable(getattr(self.store, "get_dfs_enabled", None))
+            or callable(getattr(self.store, "has_dfs_backend_configured", None))
+        ):
+            return None
+
+        from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import (
+            read_dfs_health_settings,
+        )
+
+        try:
+            return read_dfs_health_settings(
+                extra_config,
+                server_args,
+                probe_options=dfs_health_config,
+                legacy_mount_root=True,
+            )
+        except ValueError as exc:
+            logger.warning("Skipping Mooncake DFS health checks: %s", exc)
+            return None
+
+    def _init_dfs_health_manager(
+        self,
+        dfs_health_settings,
+        coordinate_health_policy,
+        legacy_distributed_dfs=None,
+    ):
+        get_dfs_enabled = getattr(self.store, "get_dfs_enabled", None)
+        if callable(get_dfs_enabled):
+            dfs_enabled = get_dfs_enabled()
+            if dfs_enabled not in (0, 1):
+                raise RuntimeError(
+                    f"Mooncake get_dfs_enabled() failed: {dfs_enabled}"
+                )
+            distributed_dfs = dfs_enabled == 1
+        else:
+            is_dfs_configured = getattr(
+                self.store, "has_dfs_backend_configured", None
+            )
+            if callable(is_dfs_configured):
+                distributed_dfs = bool(is_dfs_configured())
+            elif legacy_distributed_dfs is not None:
+                distributed_dfs = legacy_distributed_dfs
+            elif supports_feature(self.store, "dfs_health"):
+                raise RuntimeError(
+                    "Mooncake DFS health APIs require get_dfs_enabled(); "
+                    "install a matching Mooncake package."
+                )
+            else:
+                distributed_dfs = False
+        if distributed_dfs and not supports_feature(self.store, "dfs_health"):
+            logger.warning(
+                "Mooncake package lacks DFS health/policy APIs; preserving its "
+                "legacy DFS behavior without SGLang health-based failover."
+            )
+        elif distributed_dfs:
+            if dfs_health_settings is None:
+                rc = self.store.set_dfs_access_policy(False, False)
+                if rc != 0:
+                    raise RuntimeError(
+                        f"Failed to disable DFS without health checks: {rc}"
+                    )
+                self._dfs_health_disabled = True
+                return
+
+            from sglang.srt.mem_cache.storage.mooncake_store.dfs_health import (
+                MooncakeDfsHealthManager,
+            )
+
+            # Standalone callers can supply a path without a launcher endpoint.
+            mount_endpoint = dfs_health_settings.mount_endpoint
+            if dfs_health_settings.mount_root is not None and mount_endpoint is None:
+                from sglang.srt.mem_cache.storage.mooncake_store.dfs_mount_health import (
+                    standalone_mount_endpoint,
+                )
+
+                mount_endpoint = standalone_mount_endpoint()
+
+            # Constructor installs fail-closed read/write policy before
+            # warmup. No setup parameter is used for the initial policy.
+            self._dfs_health_manager = MooncakeDfsHealthManager(
+                self.store,
+                dfs_health_settings.probe_config,
+                defer_policy_application=coordinate_health_policy,
+                mount_root=dfs_health_settings.mount_root,
+                mount_endpoint=mount_endpoint,
+            )
+
     @staticmethod
     def _iter_host_pool_buffers(host_pool: HostKVCache):
         get_buffers = getattr(
@@ -790,9 +903,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if buf is not None:
                 yield buf
 
-    def check_server(self):
-        master_server_ip = self.config.master_server_address.split(":")[0]
-        segments_url = f"http://{master_server_ip}:{self.config.master_metrics_port}/get_all_segments"
+    def check_server(self, master_server_address=None):
+        address = (
+            self.config.master_server_address
+            if master_server_address is None else master_server_address
+        )
+        host = NetworkAddress.parse(address).host if ":" in address else address
+        segments_url = NetworkAddress(host, self.config.master_metrics_port).to_url()
+        segments_url += "/get_all_segments"
         start_time = time.perf_counter()
 
         check_result = False
@@ -1114,97 +1232,169 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         final_pages = restorable[-1] if restorable else 0
         return PoolTransferResult(final_pages, hit_count, restorable)
 
-    def _batch_io_v2(self, transfers: List[PoolTransfer], is_set: bool):
-        # Expand every pool first so one logical operation becomes one Mooncake
-        # RPC rather than one RPC per hybrid-cache component.
-        prepared = []
-        all_key_strs = []
-        all_ptrs = []
-        all_sizes = []
-        all_group_ids = []
-        buffer_requests = []
-        for transfer in transfers:
-            host_pool = self.registered_pools.get(transfer.name)
-            keys = transfer.keys
-            if host_pool is None:
-                raise ValueError(f"Unregistered Mooncake hybrid pool: {transfer.name}")
-            page_size = host_pool.page_size or 1
-            host_indices = transfer.host_indices
-            assert len(keys) > 0
-            assert len(keys) == len(host_indices) // page_size
+    def _prepare_v2_buffers(
+        self,
+        buffer_requests: Sequence[_PoolBufferRequest],
+        write_mask: Optional[list[bool]] = None,
+    ) -> _BufferMeta:
+        """Return buffer metadata in the flattened physical-key order.
 
-            tagged_keys = self._tag_keys(keys)
-            key_strs, key_multiplier = self._get_hybrid_page_component_keys(
-                keys, transfer
+        If any key spans multiple regions, wrap single regions in one-element
+        lists so every key uses the same native API. A fully skipped page keeps
+        zero placeholders until the caller selects the keys marked in write_mask.
+        """
+        all_ptrs: list[_BufferValue] = []
+        all_sizes: list[_BufferValue] = []
+        for request in buffer_requests:
+            pool_mask = (
+                write_mask[request.start : request.start + len(request.key_strs)]
+                if write_mask is not None
+                else None
             )
-            key_strs = self._tag_keys(key_strs)
-            start = len(all_key_strs)
-            all_key_strs.extend(key_strs)
-            buffer_requests.append(
-                (host_pool, host_indices, key_strs, key_multiplier, start)
-            )
-            if is_set and self._can_use_group_semantics():
-                all_group_ids.extend(
-                    self._expand_group_ids(tagged_keys, key_multiplier)
-                )
-            prepared.append((transfer.name, key_multiplier, start, len(all_key_strs)))
-
-        if not prepared:
-            return {}
-
-        exist_result = self._batch_exist(all_key_strs) if is_set else None
-        for host_pool, host_indices, key_strs, key_multiplier, start in buffer_requests:
             pool_ptrs, pool_sizes = self._build_pool_buffer_meta(
-                host_pool=host_pool,
-                host_indices=host_indices,
-                key_strs=key_strs,
-                key_multiplier=key_multiplier,
-                exist_states=(
-                    exist_result[start : start + len(key_strs)]
-                    if exist_result is not None
-                    else None
-                ),
+                host_pool=request.host_pool,
+                host_indices=request.host_indices,
+                key_strs=request.key_strs,
+                key_multiplier=request.key_multiplier,
+                write_mask=pool_mask,
             )
             all_ptrs.extend(pool_ptrs)
             all_sizes.extend(pool_sizes)
 
         if any(isinstance(ptr, Sequence) for ptr in all_ptrs):
-            all_ptrs = [
-                list(ptr) if isinstance(ptr, Sequence) else [ptr] for ptr in all_ptrs
-            ]
-            all_sizes = [
-                list(size) if isinstance(size, Sequence) else [size]
-                for size in all_sizes
-            ]
+            return _MultiBufferMeta(
+                ptrs=[
+                    list(ptr) if isinstance(ptr, Sequence) else [ptr]
+                    for ptr in all_ptrs
+                ],
+                sizes=[
+                    list(size) if isinstance(size, Sequence) else [size]
+                    for size in all_sizes
+                ],
+            )
 
-        if is_set:
-            assert exist_result is not None
-            io_results = [0 if state == 1 else -1 for state in exist_result]
-            missing_idx = [i for i, state in enumerate(exist_result) if state != 1]
-            if missing_idx:
-                put_results = self._put_batch_zero_copy_impl(
-                    [all_key_strs[i] for i in missing_idx],
-                    [all_ptrs[i] for i in missing_idx],
-                    [all_sizes[i] for i in missing_idx],
-                    self._filter_group_ids(
-                        all_group_ids if all_group_ids else None, missing_idx
-                    ),
+        # Each pool supplies matching pointer and size layouts.
+        return _SingleBufferMeta(
+            ptrs=cast(list[int], all_ptrs), sizes=cast(list[int], all_sizes)
+        )
+
+    def _batch_io_v2(
+        self,
+        transfers: List[PoolTransfer],
+        is_set: bool,
+        write_policy: Optional[MooncakeWriteTargetPolicy] = None,
+    ) -> dict:
+        # Flatten physical keys and record each pool range before probing.
+        prepared = []
+        keys: list[str] = []
+        group_ids: list[str] = []
+        buffer_requests: list[_PoolBufferRequest] = []
+        for transfer in transfers:
+            host_pool = self.registered_pools.get(transfer.name)
+            page_keys = transfer.keys
+            if host_pool is None:
+                raise ValueError(f"Unregistered Mooncake hybrid pool: {transfer.name}")
+            page_size = host_pool.page_size or 1
+            host_indices = transfer.host_indices
+            if (
+                not page_keys
+                or host_indices is None
+                or len(host_indices) != len(page_keys) * page_size
+            ):
+                raise ValueError(f"Invalid Mooncake page indices for pool {transfer.name}")
+
+            key_strs, key_multiplier = self._get_hybrid_page_component_keys(
+                page_keys, transfer
+            )
+            key_strs = self._tag_keys(key_strs)
+            start = len(keys)
+            keys.extend(key_strs)
+            buffer_requests.append(
+                _PoolBufferRequest(
+                    host_pool, host_indices, key_strs, key_multiplier, start
                 )
-                for i, res in zip(missing_idx, put_results):
-                    io_results[i] = res
+            )
+            if is_set and self._can_use_group_semantics():
+                group_ids.extend(
+                    self._expand_group_ids(self._tag_keys(page_keys), key_multiplier)
+                )
+            prepared.append((transfer.name, key_multiplier, start, len(keys)))
+
+        policy_write = write_policy is not None
+        if not prepared:
+            return _BatchSetResult({}, {}) if policy_write else {}
+        if is_set:
+            if policy_write:
+                if len(set(keys)) != len(keys):
+                    raise ValueError("Duplicate Mooncake physical key in policy write")
+                io_results = self._existing_objects_with_policy(keys, write_policy)
+                write_mask = [state == 0 for state in io_results]
+            else:
+                existing = self._batch_exist(keys)
+                write_mask = [state != 1 for state in existing]
+                io_results = [0 if state == 1 else -1 for state in existing]
+
+            missing = [i for i, write in enumerate(write_mask) if write]
+            if missing:
+                buffers = self._prepare_v2_buffers(buffer_requests, write_mask)
+                write_keys = [keys[i] for i in missing]
+                write_ptrs = [buffers.ptrs[i] for i in missing]
+                write_sizes = [buffers.sizes[i] for i in missing]
+                write_groups = self._filter_group_ids(group_ids or None, missing)
+                put_results = self._put_batch_zero_copy_impl(
+                    write_keys,
+                    write_ptrs,
+                    write_sizes,
+                    write_groups,
+                    write_policy=write_policy,
+                )
+                for i, result in zip(missing, put_results):
+                    io_results[i] = result
         else:
+            buffers = self._prepare_v2_buffers(buffer_requests)
             io_results = self._get_batch_zero_copy_impl(
-                all_key_strs, all_ptrs, all_sizes
+                keys, buffers.ptrs, buffers.sizes
             )
 
-        results: dict = {}
-        for name, key_multiplier, start, end in prepared:
-            results[name] = self._batch_postprocess(
-                io_results[start:end],
-                is_set_operate=is_set,
-                key_multiplier=key_multiplier,
+        page_codes = (
+            [0 if code == 1 else code for code in io_results]
+            if policy_write
+            else io_results
+        )
+        pools = {
+            name: self._batch_postprocess(
+                page_codes[start:end], is_set_operate=is_set, key_multiplier=multiplier
             )
-        return results
+            for name, multiplier, start, end in prepared
+        }
+        if policy_write:
+            return _BatchSetResult(pools, dict(zip(keys, io_results)))
+        return pools
+
+    def _existing_objects_with_policy(
+        self, key_strs: List[str], write_policy: MooncakeWriteTargetPolicy
+    ) -> List[int]:
+        # Only skip an explicit write when every target tier is readable.
+        def check(read_policy: MooncakeReadSourcePolicy) -> List[int]:
+            try:
+                values = self._batch_exist(key_strs, read_policy)
+            except Exception as error:
+                logger.warning(
+                    "Mooncake policy existence probe failed: %s", type(error).__name__
+                )
+                return [-1] * len(key_strs)
+            return [
+                value if type(value) is int and value <= 1 else -1
+                for value in values
+            ]
+
+        sources = write_policy.probe_sources
+        if len(sources) == 1:
+            return check(sources[0])
+
+        memory, dfs = map(check, sources)
+        # Preserve the first probe error even if both tiers failed.
+        return [mem if mem < 0 else min(mem, disk) for mem, disk in zip(memory, dfs)]
 
     def _build_pool_buffer_meta(
         self,
@@ -1212,21 +1402,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         host_indices: torch.Tensor,
         key_strs: List[str],
         key_multiplier: int,
-        exist_states: Optional[List[int]],
-    ) -> Tuple[List[Any], List[Any]]:
+        write_mask: Optional[List[bool]],
+    ) -> tuple[list[_BufferValue], list[_BufferValue]]:
         # Only pages the store is missing need per-layer addresses. Zero
         # placeholders keep result and group offsets aligned for the rest.
         object_indices = list(range(len(key_strs)))
-        if exist_states is not None:
+        if write_mask is not None:
             missing_pages = [
                 page
                 for page in range(len(key_strs) // key_multiplier)
-                if any(
-                    state != 1
-                    for state in exist_states[
-                        page * key_multiplier : (page + 1) * key_multiplier
-                    ]
-                )
+                if any(write_mask[page * key_multiplier : (page + 1) * key_multiplier])
             ]
             if not missing_pages:
                 return [0] * len(key_strs), [0] * len(key_strs)
@@ -1256,8 +1441,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 f"keys={len(selected_keys)}, ptrs={len(ptr_list)}, "
                 f"sizes={len(element_size_list)}"
             )
-        pool_ptrs = [0] * len(key_strs)
-        pool_sizes = [0] * len(key_strs)
+        pool_ptrs: list[_BufferValue] = [0] * len(key_strs)
+        pool_sizes: list[_BufferValue] = [0] * len(key_strs)
         for index, ptr, size in zip(object_indices, ptr_list, element_size_list):
             pool_ptrs[index] = ptr
             pool_sizes[index] = size
@@ -1275,7 +1460,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         transfers: List[PoolTransfer],
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> dict:
-        return self._batch_io_v2(transfers, is_set=True)
+        write_policy = (
+            extra_info.mooncake_write_policy if extra_info is not None else None
+        )
+        if write_policy is not None and not isinstance(
+            write_policy, MooncakeWriteTargetPolicy
+        ):
+            raise ValueError("invalid Mooncake write policy")
+        return self._batch_io_v2(transfers, is_set=True, write_policy=write_policy)
 
     def _get_mha_split_heads_buffer_meta(self, keys, indices):
         ptr_list, element_size_list = (
@@ -1300,19 +1492,22 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         key_strs: List[str],
         ptr_list: List[int],
         element_size_list: List[int],
-    ) -> Tuple[List[Any], List[Any]]:
+    ) -> _BufferMeta:
         if len(ptr_list) == len(key_strs):
-            return ptr_list, element_size_list
+            return _SingleBufferMeta(ptrs=ptr_list, sizes=element_size_list)
 
         assert len(key_strs) > 0
         assert len(ptr_list) == len(element_size_list)
         assert len(ptr_list) % len(key_strs) == 0
 
         nbuf = len(ptr_list) // len(key_strs)
-        return [ptr_list[i : i + nbuf] for i in range(0, len(ptr_list), nbuf)], [
-            element_size_list[i : i + nbuf]
-            for i in range(0, len(element_size_list), nbuf)
-        ]
+        return _MultiBufferMeta(
+            ptrs=[ptr_list[i : i + nbuf] for i in range(0, len(ptr_list), nbuf)],
+            sizes=[
+                element_size_list[i : i + nbuf]
+                for i in range(0, len(element_size_list), nbuf)
+            ],
+        )
 
     def _get_mha_buffer_meta(self, keys, indices):
         ptr_list, element_size_list = self.mem_pool_host.get_page_buffer_meta(indices)
@@ -1630,6 +1825,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             self._dfs_health_manager = None
 
     def get_local_dfs_health_policy(self) -> tuple[bool, bool] | None:
+        if getattr(self, "_dfs_health_disabled", False):
+            return False, False
         if self._dfs_health_manager is None:
             return None
         return self._dfs_health_manager.local_policy()
@@ -1647,34 +1844,52 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         buffer_ptrs: List[Any],
         buffer_sizes: List[Any],
         group_ids: Optional[List[str]] = None,
+        write_policy: Optional[MooncakeWriteTargetPolicy] = None,
     ) -> List[int]:
-        config = None
-        if self._can_use_group_semantics() and group_ids is not None:
-            if len(group_ids) != len(key_strs):
-                raise ValueError(
-                    "Mooncake group_ids length must match key_strs length: "
-                    f"{len(group_ids)} != {len(key_strs)}"
-                )
-            config = self._replicate_config_cls()
-            config.group_ids = group_ids
+        use_groups = self._can_use_group_semantics() and group_ids is not None
+        if use_groups and len(group_ids) != len(key_strs):
+            raise ValueError(
+                "Mooncake group_ids length must match key_strs length: "
+                f"{len(group_ids)} != {len(key_strs)}"
+            )
 
-        if self._uses_multi_buffer(buffer_ptrs):
-            if config is not None:
-                results = self.store.batch_put_from_multi_buffers(
-                    key_strs, buffer_ptrs, buffer_sizes, config
-                )
+        config = None
+        if use_groups or write_policy is not None:
+            config = self._replicate_config_cls()
+            if use_groups:
+                config.group_ids = group_ids
+
+        if write_policy is not None:
+            # The policy interface takes a list of buffers per object.
+            buffer_ptrs = [
+                list(ptr) if isinstance(ptr, Sequence) else [ptr] for ptr in buffer_ptrs
+            ]
+            buffer_sizes = [
+                list(size) if isinstance(size, Sequence) else [size]
+                for size in buffer_sizes
+            ]
+            counts = write_policy.replica_counts
+            if counts is None:
+                put = self.store.batch_put_from_multi_buffers
             else:
-                results = self.store.batch_put_from_multi_buffers(
-                    key_strs, buffer_ptrs, buffer_sizes
-                )
-        elif config is not None:
-            results = self.store.batch_put_from(
-                key_strs, buffer_ptrs, buffer_sizes, config
-            )
+                config.replica_num, config.dfs_replica_num = counts
+                put = self.store.batch_put_from_multi_buffers_with_policy
+        elif self._uses_multi_buffer(buffer_ptrs):
+            put = self.store.batch_put_from_multi_buffers
         else:
-            results = self.store.batch_put_from(
-                key_strs, buffer_ptrs, buffer_sizes
-            )
+            put = self.store.batch_put_from
+
+        if config is None:
+            results = put(key_strs, buffer_ptrs, buffer_sizes)
+        else:
+            results = put(key_strs, buffer_ptrs, buffer_sizes, config)
+
+        if len(results) != len(key_strs):
+            raise RuntimeError("Mooncake batch PUT result size mismatch")
+        if write_policy is not None and any(
+            type(code) is not int or code > 0 for code in results
+        ):
+            raise RuntimeError("Mooncake object write result is unknown")
         if any(int(result) == DFS_BATCH_PUT_TIMEOUT for result in results):
             self._report_dfs_operation_timeout("write", DFS_BATCH_PUT_TIMEOUT)
         return results
@@ -1690,6 +1905,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             results = self.store.batch_get_into(
                 key_strs, buffer_ptrs, buffer_sizes
             )
+        if len(results) != len(key_strs):
+            raise RuntimeError("Mooncake batch GET result size mismatch")
         # -1608 is local BatchGet admission backpressure and must not disable
         # DFS reads. Only -1607 means admitted DFS I/O exceeded its deadline.
         if any(int(result) == DFS_BATCH_GET_TIMEOUT for result in results):
@@ -1701,13 +1918,32 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if manager is not None:
             manager.report_operation_timeout(capability, error)
 
-    def _batch_exist(self, key_strs: List[str]) -> List[int]:
+    def _batch_exist(
+        self,
+        key_strs: List[str],
+        read_policy: MooncakeReadSourcePolicy = MooncakeReadSourcePolicy.DEFAULT,
+    ) -> List[int]:
+        if not isinstance(read_policy, MooncakeReadSourcePolicy):
+            raise ValueError("invalid Mooncake read policy")
+        options = None
+        if read_policy is not MooncakeReadSourcePolicy.DEFAULT:
+            from mooncake.store import ExistOptions
+
+            options = ExistOptions(
+                prefetch_to_memory=False, read_policy=read_policy.value
+            )
+
         # A 1M LayerSplit prompt expands to many layer/component keys. Keep
         # each metadata RPC bounded instead of submitting one oversized batch.
         result = []
         for start in range(0, len(key_strs), _BATCH_EXIST_MAX_KEYS):
             keys = key_strs[start : start + _BATCH_EXIST_MAX_KEYS]
-            values = self.store.batch_is_exist(keys)
+            # Omitting options uses the native default. The binding rejects None.
+            values = (
+                self.store.batch_is_exist(keys)
+                if options is None
+                else self.store.batch_is_exist(keys, options)
+            )
             if len(values) != len(keys):
                 raise RuntimeError(
                     "Mooncake batch_is_exist result size mismatch: "
