@@ -1409,6 +1409,11 @@ class ServerArgs:
         "Specify custom warmup functions (csv) to run before server starts eg. --warmups=warmup_name1,warmup_name2 will run the functions `warmup_name1` and `warmup_name2` specified in warmup.py before the server starts listening for requests",
         NS("serving"),
     ] = None
+    enable_http_worker_reuseport: A[
+        bool,
+        "Give each Uvicorn HTTP worker its own SO_REUSEPORT listener.",
+        NS("serving"),
+    ] = False
     enable_http2: A[
         bool,
         "Use Granian instead of Uvicorn as the ASGI server, enabling HTTP/1.1 and HTTP/2 auto-negotiation. Clients may use h2c (cleartext HTTP/2) or plain HTTP/1.1. Requires 'pip install sglang[http2]'.",
@@ -4543,6 +4548,13 @@ class ServerArgs:
             raise ValueError(
                 "--enable-ssl-refresh requires --ssl-certfile and --ssl-keyfile "
                 "to be specified."
+            )
+        if self.enable_http_worker_reuseport and (
+            self.tokenizer_worker_num <= 1 or self.enable_http2
+        ):
+            raise ValueError(
+                "--enable-http-worker-reuseport requires --tokenizer-worker-num > 1 "
+                "and has no effect with --enable-http2."
             )
 
         if self.enable_http2:

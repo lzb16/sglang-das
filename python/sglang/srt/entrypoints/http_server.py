@@ -19,9 +19,14 @@ This file implements HTTP APIs for the inference engine via fastapi.
 
 import asyncio
 import dataclasses
+import errno
+import inspect
 import logging
 import os
+import signal
+import socket
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -62,6 +67,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from fastapi.routing import APIRoute
+from uvicorn.supervisors.multiprocess import Multiprocess
 
 from sglang.srt.configs.embedding_model_spec import resolved_embedding_plan
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
@@ -2539,6 +2545,182 @@ def _wait_weights_ready():
     )
 
 
+_REUSEPORT_RESERVATION_LOCK_TIMEOUT_SEC = 10.0
+
+
+class _SigquitForwardingMultiprocess(Multiprocess):
+    """uvicorn supervisor that keeps SIGQUIT meaning "a child failed".
+
+    ``Multiprocess.__init__`` replaces the SIGQUIT handler with a queue that has
+    no ``handle_quit``, so a scheduler's SIGQUIT to this process is dropped and
+    the server outlives its schedulers. The handler installed before uvicorn
+    took over is called from the supervisor loop instead.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self._sigquit_handler = signal.getsignal(signal.SIGQUIT)
+        super().__init__(*args, **kwargs)
+
+    def handle_quit(self) -> None:
+        if self._sigquit_handler == signal.SIG_IGN:
+            return
+        if callable(self._sigquit_handler):
+            self._sigquit_handler(signal.SIGQUIT, None)
+        else:
+            logger.error("Received SIGQUIT from a child process; exiting.")
+            kill_process_tree(os.getpid())
+
+
+def _run_uvicorn_workers(app_path: str, **uvicorn_options) -> None:
+    """What ``uvicorn.run()`` does for workers > 1, minus its SIGQUIT trap."""
+    config = uvicorn.Config(app_path, **uvicorn_options)
+    sockets = [config.bind_socket()]
+    try:
+        if "target" in inspect.signature(Multiprocess.__init__).parameters:
+            # uvicorn < 0.51 (not pinned on every platform): the supervisor is
+            # given the server's run().
+            supervisor = _SigquitForwardingMultiprocess(
+                config, target=uvicorn.Server(config=config).run, sockets=sockets
+            )
+        else:
+            supervisor = _SigquitForwardingMultiprocess(config, sockets=sockets)
+        supervisor.run()
+    finally:
+        for sock in sockets:
+            sock.close()
+
+
+class _ReusePortMultiprocess(_SigquitForwardingMultiprocess):
+    """Give each uvicorn worker a private SO_REUSEPORT listener.
+
+    uvicorn's supervisor reads ``self.sockets`` once per worker it spawns, so a
+    fresh listener is handed out on every read and the parent's copy is closed
+    once the child holds it; the lifecycle (health checks, restarts, SIGTTIN)
+    stays uvicorn's own. Requires uvicorn >= 0.51, whose Process builds its
+    own Server.
+    """
+
+    def __init__(self, config: uvicorn.Config):
+        if "target" in inspect.signature(Multiprocess.__init__).parameters:
+            raise RuntimeError(
+                "--enable-http-worker-reuseport requires uvicorn >= 0.51 "
+                "(current Multiprocess still expects a target callable)."
+            )
+        self._handed_out: List[socket.socket] = []
+        self._reserved_socket: Optional[socket.socket] = _reserve_reuseport_socket(
+            config
+        )
+        self._socket_family = self._reserved_socket.family
+        self._socket_address = self._reserved_socket.getsockname()
+        try:
+            super().__init__(config, sockets=[])
+        except BaseException:
+            self._reserved_socket.close()
+            self._reserved_socket = None
+            raise
+
+    @property
+    def sockets(self) -> List[socket.socket]:
+        self._close_handed_out()
+        sock = self._reserved_socket
+        self._reserved_socket = None
+        if sock is None:
+            sock = _bind_reuseport_socket(
+                self.config, self._socket_family, self._socket_address
+            )
+        self._handed_out.append(sock)
+        return [sock]
+
+    @sockets.setter
+    def sockets(self, value: List[socket.socket]) -> None:
+        if value:
+            raise ValueError("_ReusePortMultiprocess binds its own listeners")
+
+    def _close_handed_out(self) -> None:
+        # Each spawn site starts its Process before the next read, so every
+        # listener handed out so far is already held by its child.
+        for sock in self._handed_out:
+            sock.close()
+        self._handed_out.clear()
+
+    def init_processes(self) -> None:
+        try:
+            super().init_processes()
+        except BaseException:
+            self.terminate_all()
+            self.join_all()
+            raise
+        finally:
+            self._close_handed_out()
+
+    def restart_all(self) -> None:
+        try:
+            super().restart_all()
+        finally:
+            self._close_handed_out()
+
+    def keep_subprocess_alive(self) -> None:
+        try:
+            super().keep_subprocess_alive()
+        finally:
+            self._close_handed_out()
+
+    def handle_ttin(self) -> None:
+        try:
+            super().handle_ttin()
+        finally:
+            self._close_handed_out()
+
+
+def _bind_reuseport_socket(config: uvicorn.Config, family, address) -> socket.socket:
+    sock = socket.socket(family=family)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        sock.bind(address)
+        sock.listen(config.backlog)
+        sock.set_inheritable(True)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def _reserve_reuseport_socket(config: uvicorn.Config) -> socket.socket:
+    if sys.platform != "linux":
+        raise RuntimeError("--enable-http-worker-reuseport is only supported on Linux.")
+    try:
+        family = socket.AF_INET6 if ":" in config.host else socket.AF_INET
+        address = socket.getaddrinfo(config.host, config.port, family)[0][4]
+        if config.port == 0:
+            sock = _bind_reuseport_socket(config, family, address)
+            config.port = sock.getsockname()[1]
+            return sock
+        name = f"\0sglang-reuseport-{os.geteuid()}-{config.port}"
+        deadline = time.monotonic() + _REUSEPORT_RESERVATION_LOCK_TIMEOUT_SEC
+        with socket.socket(socket.AF_UNIX) as reservation:
+            while True:
+                try:
+                    reservation.bind(name)
+                    break
+                except OSError as error:
+                    if error.errno != errno.EADDRINUSE:
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            "Timed out waiting for SO_REUSEPORT reservation "
+                            f"lock on port {config.port}"
+                        ) from error
+                    time.sleep(0.01)
+            with socket.socket(family=family) as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind(address)
+            return _bind_reuseport_socket(config, family, address)
+    except OSError as error:
+        logger.error(error)
+        raise SystemExit(1) from error
+
+
 def _run_granian_server(
     host,
     port,
@@ -2563,8 +2745,6 @@ def _run_granian_server(
     The event loop is uvloop. The default backlog and backpressure values are set
     exactly like uvicorn's defaults.
     """
-    import signal
-
     from granian import Granian
     from granian.constants import HTTPModes, Interfaces, Loops
     from granian.http import HTTP2Settings
@@ -2809,21 +2989,31 @@ def _setup_and_run_http_server(
                     ssl_keyfile_password=server_args.ssl_keyfile_password,
                 )
             else:
-                uvicorn.run(
-                    "sglang.srt.entrypoints.http_server:app",
-                    host=server_args.host,
-                    port=server_args.port,
-                    root_path=server_args.fastapi_root_path,
-                    log_level=server_args.log_level_http or server_args.log_level,
-                    timeout_keep_alive=envs.SGLANG_TIMEOUT_KEEP_ALIVE.get(),
-                    timeout_worker_healthcheck=envs.SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT.get(),
-                    loop="uvloop",
-                    workers=server_args.tokenizer_worker_num,
-                    ssl_keyfile=server_args.ssl_keyfile,
-                    ssl_certfile=server_args.ssl_certfile,
-                    ssl_ca_certs=server_args.ssl_ca_certs,
-                    ssl_keyfile_password=server_args.ssl_keyfile_password,
-                )
+                app_path = "sglang.srt.entrypoints.http_server:app"
+                uvicorn_options = {
+                    "host": server_args.host,
+                    "port": server_args.port,
+                    "root_path": server_args.fastapi_root_path,
+                    "log_level": server_args.log_level_http or server_args.log_level,
+                    "timeout_keep_alive": envs.SGLANG_TIMEOUT_KEEP_ALIVE.get(),
+                    "timeout_worker_healthcheck": envs.SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT.get(),
+                    "loop": "uvloop",
+                    "workers": server_args.tokenizer_worker_num,
+                    "ssl_keyfile": server_args.ssl_keyfile,
+                    "ssl_certfile": server_args.ssl_certfile,
+                    "ssl_ca_certs": server_args.ssl_ca_certs,
+                    "ssl_keyfile_password": server_args.ssl_keyfile_password,
+                }
+                if server_args.enable_http_worker_reuseport:
+                    config = uvicorn.Config(app_path, **uvicorn_options)
+                    supervisor = _ReusePortMultiprocess(config)
+                    logger.info(
+                        f"Uvicorn running on {config.host}:{config.port} "
+                        f"with {config.workers} SO_REUSEPORT workers"
+                    )
+                    supervisor.run()
+                else:
+                    _run_uvicorn_workers(app_path, **uvicorn_options)
     finally:
         if server_args.tokenizer_worker_num > 1:
             if multi_tokenizer_args_shm is not None:

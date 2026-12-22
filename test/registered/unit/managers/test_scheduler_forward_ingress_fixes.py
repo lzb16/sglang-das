@@ -629,9 +629,11 @@ class TestFailFast(CustomTestCase):
             scheduler_module, "TokenizedGenerateReqInput", FakeRequest
         ):
             process.return_value.parent.return_value = parent
-            scheduler_module.run_scheduler_process(
-                MagicMock(), MagicMock(), 0, 0, 0, 0, 0, 0, None, MagicMock()
-            )
+            with self.assertRaises(SystemExit) as exited:
+                scheduler_module.run_scheduler_process(
+                    MagicMock(), MagicMock(), 0, 0, 0, 0, 0, 0, None, MagicMock()
+                )
+        self.assertEqual(exited.exception.code, 1)
         parent.send_signal.assert_called_once_with(signal.SIGQUIT)
         self.assertEqual(killpg.call_count, int(killpg_enabled))
 
