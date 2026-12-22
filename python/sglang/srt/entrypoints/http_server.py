@@ -23,6 +23,7 @@ import errno
 import inspect
 import logging
 import os
+import signal
 import socket
 import ssl
 import sys
@@ -2547,7 +2548,49 @@ def _wait_weights_ready():
 _REUSEPORT_RESERVATION_LOCK_TIMEOUT_SEC = 10.0
 
 
-class _ReusePortMultiprocess(Multiprocess):
+class _SigquitForwardingMultiprocess(Multiprocess):
+    """uvicorn supervisor that keeps SIGQUIT meaning "a child failed".
+
+    ``Multiprocess.__init__`` replaces the SIGQUIT handler with a queue that has
+    no ``handle_quit``, so a scheduler's SIGQUIT to this process is dropped and
+    the server outlives its schedulers. The handler installed before uvicorn
+    took over is called from the supervisor loop instead.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self._sigquit_handler = signal.getsignal(signal.SIGQUIT)
+        super().__init__(*args, **kwargs)
+
+    def handle_quit(self) -> None:
+        if self._sigquit_handler == signal.SIG_IGN:
+            return
+        if callable(self._sigquit_handler):
+            self._sigquit_handler(signal.SIGQUIT, None)
+        else:
+            logger.error("Received SIGQUIT from a child process; exiting.")
+            kill_process_tree(os.getpid())
+
+
+def _run_uvicorn_workers(app_path: str, **uvicorn_options) -> None:
+    """What ``uvicorn.run()`` does for workers > 1, minus its SIGQUIT trap."""
+    config = uvicorn.Config(app_path, **uvicorn_options)
+    sockets = [config.bind_socket()]
+    try:
+        if "target" in inspect.signature(Multiprocess.__init__).parameters:
+            # uvicorn < 0.51 (not pinned on every platform): the supervisor is
+            # given the server's run().
+            supervisor = _SigquitForwardingMultiprocess(
+                config, target=uvicorn.Server(config=config).run, sockets=sockets
+            )
+        else:
+            supervisor = _SigquitForwardingMultiprocess(config, sockets=sockets)
+        supervisor.run()
+    finally:
+        for sock in sockets:
+            sock.close()
+
+
+class _ReusePortMultiprocess(_SigquitForwardingMultiprocess):
     """Give each uvicorn worker a private SO_REUSEPORT listener.
 
     uvicorn's supervisor reads ``self.sockets`` once per worker it spawns, so a
@@ -2702,8 +2745,6 @@ def _run_granian_server(
     The event loop is uvloop. The default backlog and backpressure values are set
     exactly like uvicorn's defaults.
     """
-    import signal
-
     from granian import Granian
     from granian.constants import HTTPModes, Interfaces, Loops
     from granian.http import HTTP2Settings
@@ -2972,7 +3013,7 @@ def _setup_and_run_http_server(
                     )
                     supervisor.run()
                 else:
-                    uvicorn.run(app_path, **uvicorn_options)
+                    _run_uvicorn_workers(app_path, **uvicorn_options)
     finally:
         if server_args.tokenizer_worker_num > 1:
             if multi_tokenizer_args_shm is not None:

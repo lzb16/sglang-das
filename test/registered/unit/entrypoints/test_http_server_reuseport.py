@@ -251,5 +251,103 @@ def test_real_uvicorn_worker_accepts_on_private_listener(config):
         supervisor.join_all()
 
 
+def _make_sigquit_supervisor(config):
+    if "target" in inspect.signature(http_server.Multiprocess.__init__).parameters:
+        return http_server._SigquitForwardingMultiprocess(
+            config, target=uvicorn.Server(config=config).run, sockets=[]
+        )
+    return http_server._SigquitForwardingMultiprocess(config, sockets=[])
+
+
+def test_supervisor_forwards_sigquit_to_handler_installed_before_it(config):
+    """uvicorn's supervisor must not swallow a failed child's SIGQUIT, or the
+    server keeps serving after its schedulers die."""
+    received = []
+    signal.signal(signal.SIGQUIT, lambda signum, frame: received.append(signum))
+    supervisor = _make_sigquit_supervisor(config)
+
+    signal.raise_signal(signal.SIGQUIT)
+    assert received == []  # uvicorn's own handler only queues it
+    supervisor.handle_signals()
+
+    assert received == [signal.SIGQUIT]
+    assert issubclass(
+        http_server._ReusePortMultiprocess, http_server._SigquitForwardingMultiprocess
+    )
+
+
+def test_supervisor_sigquit_respects_sig_ign(monkeypatch, config):
+    killed = []
+    monkeypatch.setattr(http_server, "kill_process_tree", killed.append)
+    signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+    supervisor = _make_sigquit_supervisor(config)
+
+    signal.raise_signal(signal.SIGQUIT)
+    supervisor.handle_signals()
+
+    assert killed == []
+
+
+def test_supervisor_sigquit_falls_back_to_kill_process_tree(monkeypatch, config):
+    killed = []
+    monkeypatch.setattr(http_server, "kill_process_tree", killed.append)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+    supervisor = _make_sigquit_supervisor(config)
+
+    signal.raise_signal(signal.SIGQUIT)
+    supervisor.handle_signals()
+
+    assert killed == [http_server.os.getpid()]
+
+
+@pytest.mark.parametrize("legacy_signature", [False, True])
+def test_run_uvicorn_workers_dispatches_and_closes_socket(
+    monkeypatch, legacy_signature
+):
+    bound_sock = Mock()
+    fake_config = Mock()
+    fake_config.bind_socket.return_value = bound_sock
+    fake_server = Mock()
+    captured = {}
+
+    if legacy_signature:
+
+        def fake_mp_init(self, config, target, sockets):
+            return None
+
+    else:
+
+        def fake_mp_init(self, config, sockets):
+            return None
+
+    class DummySupervisor:
+        def __init__(self, *args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+
+        def run(self):
+            captured["ran"] = True
+            raise RuntimeError("stop")
+
+    monkeypatch.setattr(http_server.uvicorn, "Config", Mock(return_value=fake_config))
+    monkeypatch.setattr(http_server.uvicorn, "Server", Mock(return_value=fake_server))
+    monkeypatch.setattr(http_server.Multiprocess, "__init__", fake_mp_init)
+    monkeypatch.setattr(http_server, "_SigquitForwardingMultiprocess", DummySupervisor)
+
+    with pytest.raises(RuntimeError, match="stop"):
+        http_server._run_uvicorn_workers(
+            "sglang.srt.entrypoints.http_server:app", host="127.0.0.1", port=30000
+        )
+
+    assert captured["ran"] is True
+    assert captured["args"] == (fake_config,)
+    assert captured["kwargs"]["sockets"] == [bound_sock]
+    if legacy_signature:
+        assert captured["kwargs"]["target"] is fake_server.run
+    else:
+        assert "target" not in captured["kwargs"]
+    bound_sock.close.assert_called_once()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
