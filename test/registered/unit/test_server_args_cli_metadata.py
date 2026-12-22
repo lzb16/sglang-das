@@ -160,6 +160,18 @@ class TestServerArgsMigratedCliMetadata(CustomTestCase):
         self.assertEqual(server_args.load_balance_method, "total_tokens")
         self.assertEqual(server_args.tp_size, 4)
 
+    def test_http_worker_reuseport_requires_explicit_opt_in(self):
+        for flags, expected in (
+            ([], False),
+            (["--enable-http-worker-reuseport"], True),
+        ):
+            with self.subTest(flags=flags):
+                args = self.parser.parse_args(["--model", "dummy", *flags])
+                self.assertIs(
+                    ServerArgs.from_cli_args(args).enable_http_worker_reuseport,
+                    expected,
+                )
+
     def test_mooncake_page_wise_load_options(self):
         defaults = self.parser.parse_args(["--model", "dummy"])
         self.assertEqual(defaults.mooncake_page_wise_load_threshold, 10)
