@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
 from sglang.srt.mem_cache.unified_cache.linker_fault_injection import (
     arm_load_failure_injection,
 )
+from sglang.srt.mem_cache.unified_cache.linker_config import parse_linker_load_options
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     UnifiedCacheLinker,
 )
@@ -234,6 +235,20 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         extra_config, *_ = HybridCacheController.parse_storage_backend_extra_config(
             raw_config
         )
+        (
+            self.load_mode,
+            self.prefetch_policy,
+            self.prefetch_async_lookup,
+            extra_config,
+        ) = parse_linker_load_options(extra_config)
+        if self.load_mode == "prefetch":
+            if params.pp_size > 1:
+                raise ValueError("External linker device prefetch requires pp_size=1.")
+            if self.host_prefetch_enabled:
+                raise ValueError(
+                    "Mooncake device prefetch and waiting-queue DFS host prefetch "
+                    "are mutually exclusive."
+                )
         storage_config = HiCacheStorageConfig(
             tp_rank=tp_rank,
             tp_size=tp_size,
@@ -359,7 +374,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.pending_load_started: dict[str, float] = {}
         self.gc_frozen = False
         self.load_queue: Queue[
-            tuple[int, dict[str, list[PoolTransfer]], object] | None
+            tuple[int, dict[str, list[PoolTransfer]], object]
+            | tuple[Future[bool], list[PoolTransfer], list[object]]
+            | None
         ] = Queue()
         # (rids, success) per started load batch. Pushed from a finally so a
         # failed batch still releases the tree-side locks it pinned.
@@ -369,6 +386,17 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
         self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        self.lookup_thread = None
+        if self.load_mode == "prefetch" and self.prefetch_async_lookup:
+            self.lookup_queue: Queue[
+                tuple[Future[list[int]], str, list[PoolTransfer]] | None
+            ] = Queue()
+            self.lookup_thread = threading.Thread(
+                target=self.lookup_thread_func,
+                daemon=True,
+                name=f"mooncake-lookup-tp{tp_rank}",
+            )
+            self.lookup_thread.start()
         self.load_thread = threading.Thread(
             target=self.load_thread_func,
             daemon=True,
@@ -635,6 +663,59 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 failed_get_cache.update_batch([], missing)
             return False
         return True
+
+    def submit_lookup(
+        self, rid: str, transfers: list[PoolTransfer]
+    ) -> Future[list[int]] | None:
+        if getattr(self, "lookup_thread", None) is None:
+            return super().submit_lookup(rid, transfers)
+        if not self.lookup_thread.is_alive():
+            return None
+        future: Future[list[int]] = Future()
+        self.lookup_queue.put((future, rid, list(transfers)))
+        return future
+
+    def lookup_thread_func(self) -> None:
+        while True:
+            task = self.lookup_queue.get()
+            try:
+                if task is None:
+                    return
+                future, rid, transfers = task
+                if future.set_running_or_notify_cancel():
+                    try:
+                        future.set_result(self.lookup(rid, transfers))
+                    except BaseException as error:
+                        future.set_exception(error)
+            finally:
+                self.lookup_queue.task_done()
+
+    def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
+        if self.load_mode != "prefetch" or not self.load_thread.is_alive():
+            return None
+        expanded = self.pool_group.resolve_transfers(
+            transfers, allow_partial=True, allow_missing_kv=True
+        )
+        if not expanded:
+            return None
+        self.freeze_gc_once()
+        # Recycled destinations may still be read by an overlapping forward.
+        ready_events = self.record_offload_ready()
+        future: Future[bool] = Future()
+        self.load_queue.put((future, expanded, ready_events))
+        return future
+
+    def _run_device_prefetch(self, future, transfers, ready_events) -> None:
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            for event in ready_events:
+                event.synchronize()
+            # No forward waits on this operation. The future covers every write
+            # and the lease release, without using a forward's layer counter.
+            future.set_result(self.load_layer_wise(None, [transfers]))
+        except BaseException as error:
+            future.set_exception(error)
 
     def load(self, rid: str, transfers: list[PoolTransfer]) -> bool:
         # Query establishes a boundary at which every component is restorable;
@@ -1312,6 +1393,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 if task is None:
                     return
                 counter_index, pending, ready_event = task
+                if isinstance(counter_index, Future):
+                    self._run_device_prefetch(counter_index, pending, ready_event)
+                    continue
                 success = False
                 try:
                     ready_event.synchronize()
@@ -1344,7 +1428,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     def load_layer_wise(
         self,
-        counter_index: int,
+        counter_index: int | None,
         request_transfers: list[list[PoolTransfer]],
         *,
         request_ids: list[str] | None = None,
@@ -1436,7 +1520,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         exc_info=True,
                     )
             read_layout = getattr(self, "read_layout_enabled", False)
-            if page_wise:
+            if counter_index is None:
+                if read_layout:
+                    self._load_page_wise_with_read_layout(batches, maybe_fail)
+                else:
+                    self._load_page_wise_ranges(counter_index, batches, maybe_fail)
+            elif page_wise:
                 if read_layout:
                     self._load_page_wise_with_read_layout(batches, maybe_fail)
                 else:
@@ -1456,7 +1545,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 {name.value: len(keys) for name, (keys, _) in batches.items()},
             )
         except BaseException as error:
-            self.layer_done_counter.fail(counter_index, error)
+            if counter_index is not None:
+                self.layer_done_counter.fail(counter_index, error)
             logger.exception("Mooncake layer-wise load batch failed")
         finally:
             if self.host_prefetch_enabled:
@@ -1467,7 +1557,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                                 f"Mooncake session cleanup failed: rid={rid}"
                             )
                     except BaseException as error:
-                        self.layer_done_counter.fail(counter_index, error)
+                        if counter_index is not None:
+                            self.layer_done_counter.fail(counter_index, error)
                         logger.exception("Mooncake load session cleanup failed")
                         success = False
             else:
@@ -1479,7 +1570,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         if result not in (0, None):
                             raise RuntimeError(f"Mooncake session end failed: {result}")
                     except BaseException as error:
-                        self.layer_done_counter.fail(counter_index, error)
+                        if counter_index is not None:
+                            self.layer_done_counter.fail(counter_index, error)
                         logger.exception("Mooncake load session cleanup failed")
                         success = False
         return success
@@ -1672,7 +1764,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     f"transferred={result}, expected={expected}"
                 )
 
-    def _load_page_wise_ranges(self, counter_index: int, batches, maybe_fail) -> None:
+    def _load_page_wise_ranges(
+        self, counter_index: int | None, batches, maybe_fail
+    ) -> None:
         """Load all layer ranges for each page before exposing the data."""
         all_keys: list[str] = []
         all_ptrs: list[list[int]] = []
@@ -1804,6 +1898,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return self.offload_results.get_nowait()
 
     def reset(self) -> None:
+        if getattr(self, "lookup_thread", None) is not None:
+            self.lookup_queue.join()
         if self.host_prefetch_threads:
             with self.host_prefetch_lock:
                 for entry in self.host_prefetch_entries.values():
@@ -1835,6 +1931,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     def close(self) -> None:
         self.reset()
+        if getattr(self, "lookup_thread", None) is not None:
+            self.lookup_queue.put(None)
+            self.lookup_thread.join()
         self.load_queue.put(None)
         self.offload_queue.put(None)
         for _ in self.host_prefetch_threads:

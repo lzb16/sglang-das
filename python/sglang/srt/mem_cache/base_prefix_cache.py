@@ -45,6 +45,13 @@ class PrefixCacheTrait(Protocol):
     disable: bool
 
 
+class CacheRequestHandle(NamedTuple):
+    """Identity of an external-cache request attempt."""
+
+    rid: str
+    attempt_id: int
+
+
 @dataclasses.dataclass
 class MatchPrefixParams:
     """Unified parameters for match_prefix across different cache types"""

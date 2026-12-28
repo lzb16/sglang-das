@@ -353,6 +353,23 @@ class UnifiedRadixCache(BasePrefixCache):
     def init_cache_linker(self, cache_linker: UnifiedCacheLinker) -> None:
         """Attach an external KV store directly to the device pools."""
         self._dfs_policy_sync_enabled = None
+        if getattr(cache_linker, "load_mode", "layer_wise") == "prefetch":
+            memory = get_memory()
+            config = memory.unified_cache_external_linker_config
+            (
+                _,
+                _,
+                self.prefetch_timeout_base,
+                timeout_per_ki_token,
+                _,
+            ) = HybridCacheController.parse_storage_backend_extra_config(
+                config
+                if config is not None
+                else memory.hicache_storage_backend_extra_config
+            )
+            self.prefetch_timeout_per_page = (
+                self.page_size / 1024 * timeout_per_ki_token
+            )
         self.linker = UnifiedCacheLinkerWrapper(self, cache_linker)
 
     def reset(self) -> None:
@@ -2818,6 +2835,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.linker.commit_completed_offloads(
                     [bool(success) for success in successes.tolist()]
                 )
+            if getattr(self.linker, "load_mode", None) == "prefetch":
+                self.linker.check_prefetch_events()
             return
 
         # Reap the previous round's PP-sync sends before issuing new ones.
@@ -3160,14 +3179,22 @@ class UnifiedRadixCache(BasePrefixCache):
     def evictable_size(self) -> int:
         return self.tree_core.evictable_size()
 
+    def _device_prefetch_size(self, pool: PoolName) -> int:
+        linker = getattr(self, "linker", None)
+        if getattr(linker, "load_mode", None) == "prefetch":
+            return linker.device_prefetch_size(pool)
+        return 0
+
     def protected_size(self) -> int:
-        return self.tree_core.protected_size()
+        return self.tree_core.protected_size() + self._device_prefetch_size(PoolName.KV)
 
     def full_evictable_size(self) -> int:
         return self.tree_core.full_evictable_size()
 
     def full_protected_size(self) -> int:
-        return self.tree_core.full_protected_size()
+        return self.tree_core.full_protected_size() + self._device_prefetch_size(
+            PoolName.KV
+        )
 
     def swa_evictable_size(self) -> int:
         return self.tree_core.swa_evictable_size()
@@ -3176,10 +3203,14 @@ class UnifiedRadixCache(BasePrefixCache):
         return self.tree_core.mamba_evictable_size()
 
     def swa_protected_size(self) -> int:
-        return self.tree_core.swa_protected_size()
+        return self.tree_core.swa_protected_size() + self._device_prefetch_size(
+            PoolName.SWA
+        )
 
     def mamba_protected_size(self) -> int:
-        return self.tree_core.mamba_protected_size()
+        return self.tree_core.mamba_protected_size() + self._device_prefetch_size(
+            PoolName.MAMBA
+        )
 
     def total_size(self) -> tuple[int, int]:
         return self.tree_core.total_size()

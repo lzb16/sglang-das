@@ -588,6 +588,8 @@ class Scheduler(
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
+        if self._external_device_prefetch_enabled():
+            self.tree_cache.linker.cache_linker.forward_stream = self.forward_stream
         self.emit_metrics_constants()
         self.maybe_init_hccl_dp_prewarm()
 
@@ -3453,7 +3455,14 @@ class Scheduler(
             )
         return enabled, forward_ingress
 
+    def _external_device_prefetch_enabled(self) -> bool:
+        linker = getattr(self.tree_cache, "linker", None)
+        return getattr(linker, "load_mode", None) == "prefetch"
+
     def _prefetch_kvcache(self, req: Req, *, is_retracted: bool = False):
+        linker = getattr(self.tree_cache, "linker", None)
+        if getattr(linker, "load_mode", None) == "prefetch":
+            return linker.prefetch(req)
         if (
             self.enable_waiting_queue_dfs_prefetch
             and not is_retracted
@@ -3573,7 +3582,11 @@ class Scheduler(
         if self.disaggregation_mode == DisaggregationMode.NULL:
             if self._abort_on_queued_limit(req):
                 return
-            if self.enable_waiting_queue_dfs_prefetch or self.enable_hicache_storage:
+            if (
+                self.enable_waiting_queue_dfs_prefetch
+                or self.enable_hicache_storage
+                or self._external_device_prefetch_enabled()
+            ):
                 self._prefetch_kvcache(req, is_retracted=is_retracted)
             self.waiting_queue.append(req)
             req.time_stats.set_wait_queue_entry_time()
@@ -3605,6 +3618,7 @@ class Scheduler(
                 if (
                     self.enable_waiting_queue_dfs_prefetch
                     or self.enable_hicache_storage
+                    or self._external_device_prefetch_enabled()
                 ):
                     self._prefetch_kvcache(req, is_retracted=is_retracted)
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
@@ -4180,6 +4194,8 @@ class Scheduler(
         ):
             self.tree_cache.check_hicache_events()
 
+        linker = getattr(self.tree_cache, "linker", None)
+        device_prefetch = getattr(linker, "load_mode", None) == "prefetch"
         waiting_queue_prefetch_states = None
         if self.enable_waiting_queue_dfs_prefetch:
             waiting_queue_prefetch_states = (
@@ -4316,8 +4332,11 @@ class Scheduler(
                     continue
                 abandoned_prefetch = prefetch_state == "terminal"
 
-            if self.enable_hicache_storage:
-                prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
+            if device_prefetch or self.enable_hicache_storage:
+                if device_prefetch:
+                    prefetch_done = linker.check_prefetch_progress(req.cache_request_handle)
+                else:
+                    prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
                 if not prefetch_done:
                     # skip staging requests that are ongoing prefetch
                     continue
@@ -5376,6 +5395,8 @@ class Scheduler(
         self.maybe_send_health_check_signal()
 
         if not self.is_fully_idle():
+            if self._external_device_prefetch_enabled():
+                time.sleep(0)
             return
 
         if self.enable_unified_memory:

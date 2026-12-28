@@ -96,6 +96,7 @@ from sglang.srt.mem_cache.allocation import (
 from sglang.srt.mem_cache.allocation_sizing import get_alloc_reserve_per_decode
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
+    CacheRequestHandle,
     BasePrefixCache,
     MatchPrefixParams,
     zero_match_result,
@@ -1335,6 +1336,10 @@ class Req(ReqDllmMixin):
             self.full_untruncated_fill_ids.extend(self.output_ids[n_have_output:])
         else:
             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
+
+    @property
+    def cache_request_handle(self) -> CacheRequestHandle:
+        return CacheRequestHandle(self.rid, self.prefill_attempt_count)
 
     def init_next_round_input(
         self,

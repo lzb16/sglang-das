@@ -205,6 +205,21 @@ def _create_unified_radix_cache(
 
             linker_cls = MooncakeDirectLinker
         elif backend == "mori":
+            from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+                HybridCacheController,
+            )
+            from sglang.srt.mem_cache.unified_cache.linker_config import (
+                parse_linker_load_options,
+            )
+
+            raw_config = get_memory().unified_cache_external_linker_config
+            if raw_config is not None:
+                extra_config, *_ = HybridCacheController.parse_storage_backend_extra_config(
+                    raw_config
+                )
+                load_mode, _, _, _ = parse_linker_load_options(extra_config)
+                if load_mode == "prefetch":
+                    raise ValueError("The MorI linker does not implement device prefetch.")
             from sglang.srt.mem_cache.storage.umbp.umbp_direct_linker import (
                 UMBPDirectLinker,
             )
