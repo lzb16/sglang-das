@@ -921,6 +921,8 @@ class UnifiedRadixCache(BasePrefixCache):
     def cache_finished_req(
         self, req: Req, is_insert: bool = True, *, kv_len_to_handle: int, **kwargs
     ) -> None:
+        if getattr(self.linker, "load_mode", None) == "prefetch":
+            self.linker.release_device_prefetch(req.cache_request_handle)
         if self.session.try_cache_finished_req(req, is_insert=is_insert, **kwargs):
             # release_session has run the tree-lock release this needs.
             logger.debug(

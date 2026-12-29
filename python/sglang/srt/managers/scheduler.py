@@ -4417,6 +4417,11 @@ class Scheduler(
             return None, running_batch
 
         can_run_set = set(can_run_list)
+        if device_prefetch:
+            # The adder has taken each admitted request's lock; requests it
+            # rejected keep their publication hold for the next attempt.
+            for req in can_run_list:
+                linker.adopt_prefetch(req)
         self.waiting_queue = [x for x in self.waiting_queue if x not in can_run_set]
         if adder.preempt_list:
             for req in adder.preempt_list:

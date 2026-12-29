@@ -98,14 +98,21 @@ def _cache_for_wrapper(**kwargs):
     return SimpleNamespace(**defaults)
 
 
-def _async_prefetch_case():
+def _async_prefetch_case(*, request_aware=False):
     lookup = Future()
     load = Future()
     backend = _FakeLinker()
     backend.load_mode = "prefetch"
-    backend.prefetch_async_lookup = True
+    backend.prefetch_async_lookup = not request_aware
+    backend.request_prefetch = request_aware
     backend.submit_lookup = MagicMock(return_value=lookup)
     backend.prefetch = MagicMock(return_value=load)
+    if request_aware:
+        backend.submit_prefetch_lookup = MagicMock(return_value=lookup)
+        backend.prefetch_request = MagicMock(return_value=load)
+        backend.cancel_prefetch_request = MagicMock()
+        backend.release_prefetch_request = MagicMock()
+        backend.poll_prefetch = MagicMock()
 
     transfer = PoolTransfer(name=PoolName.KV, keys=["external"])
     component = SimpleNamespace(
@@ -143,11 +150,207 @@ def _async_prefetch_case():
         extra_key=None,
         cache_salt=None,
         positional_embed_overrides=None,
+        session=None,
+        multimodal_inputs=None,
+        input_embeds=None,
+        is_dllm=lambda: False,
+        beam_group=None,
+        return_logprob=True,
+        kv=None,
         full_untruncated_fill_ids=array("q", [1, 2, 3]),
         _compute_max_prefix_len=lambda length: length - 1,
         init_next_round_input=MagicMock(),
     )
     return wrapper, cache, request, lookup, load, component
+
+
+@pytest.mark.parametrize("terminal", ["admit", "release", "replace", "reset", "close"])
+def test_request_prefetch_publication_hold(terminal):
+    wrapper, cache, req, lookup, load, _ = _async_prefetch_case(request_aware=True)
+    backend = wrapper.cache_linker
+    handle = req.cache_request_handle
+    expected_tokens = req.full_untruncated_fill_ids.tobytes()
+    wrapper.prefetch(req)
+    context = backend.submit_prefetch_lookup.call_args.args[0]
+    req.full_untruncated_fill_ids[-1] = 42
+    assert context.request == handle
+    assert context.token_ids == expected_tokens
+    assert (
+        context.local_hit_tokens,
+        context.max_restore_tokens,
+        context.page_size,
+    ) == (
+        0,
+        2,
+        2,
+    )
+    assert context.features == frozenset({"return_logprob"})
+    backend.submit_lookup.assert_not_called()
+    wrapper._build_load_transfers.assert_not_called()
+
+    lookup.set_result([1])
+    wrapper.check_prefetch_events()
+    backend.prefetch_request.assert_called_once()
+    assert backend.prefetch_request.call_args.args[0] == handle
+    backend.prefetch.assert_not_called()
+    backend.release_prefetch_request.assert_not_called()
+    load.set_result(True)
+    wrapper.check_prefetch_events()
+    backend.release_prefetch_request.assert_called_once_with(handle)
+    assert backend.poll_prefetch.call_count == 2
+    held = wrapper.prefetch_holds[handle]
+    assert held[0] == 11
+    cache.dec_lock_ref.assert_called_once()  # Only the lookup anchor is unlocked.
+
+    wrapper.prefetch(req)
+    backend.submit_prefetch_lookup.assert_called_once()
+    if terminal == "admit":
+        wrapper.adopt_prefetch(req)
+    elif terminal == "release":
+        wrapper.release_device_prefetch(handle)
+    elif terminal == "replace":
+        req.cache_request_handle = CacheRequestHandle(req.rid, 1)
+        backend.submit_prefetch_lookup.return_value = Future()
+        wrapper.prefetch(req)
+        assert req.cache_request_handle in wrapper.device_prefetches
+        assert backend.submit_prefetch_lookup.call_args.args[0].request != handle
+    else:
+        getattr(wrapper, terminal)()
+    assert not wrapper.prefetch_holds
+    cache.dec_lock_ref.assert_called_with(*held)
+    backend.release_prefetch_request.assert_called_once_with(handle)
+
+
+@pytest.mark.parametrize("stage", ["lookup", "load"])
+@pytest.mark.parametrize("stop", ["cancel", "replace", "peer_reject", "reset", "close"])
+def test_request_prefetch_releases_only_after_active_future_finishes(stage, stop):
+    wrapper, cache, req, lookup, load, component = _async_prefetch_case(
+        request_aware=True
+    )
+    backend = wrapper.cache_linker
+    handle = req.cache_request_handle
+    active = lookup if stage == "lookup" else load
+    assert active.set_running_or_notify_cancel()
+
+    if stop == "peer_reject":
+        # Scalar agreements are lookup acceptance/readiness, allocation, and
+        # load acceptance. The sparse prefix-mask agreement has two entries.
+        scalar_calls = 0
+
+        def reject_on_peer(tensor, op):
+            nonlocal scalar_calls
+            if tensor.ndim == 1 and tensor.numel() == 1:
+                scalar_calls += 1
+                if scalar_calls == (1 if stage == "lookup" else 4):
+                    tensor.zero_()
+
+        cache._all_reduce_attn_groups = reject_on_peer
+
+    wrapper.prefetch(req)
+    if stage == "load":
+        lookup.set_result([1])
+        wrapper.check_prefetch_events()
+
+    result = [1] if stage == "lookup" else True
+    if stop in ("reset", "close"):
+        setattr(backend, stop, MagicMock(side_effect=lambda: active.set_result(result)))
+        getattr(wrapper, stop)()
+    else:
+        if stop == "cancel":
+            wrapper.release_device_prefetch(handle)
+        elif stop == "replace":
+            req.cache_request_handle = CacheRequestHandle(req.rid, 1)
+            backend.submit_prefetch_lookup.return_value = Future()
+            wrapper.prefetch(req)
+        wrapper.check_prefetch_events()
+        backend.release_prefetch_request.assert_not_called()
+        component.update_external_linker_load.assert_not_called()
+        active.set_result(result)
+        wrapper.check_prefetch_events()
+
+    wrapper.check_prefetch_events()
+    backend.cancel_prefetch_request.assert_called_once_with(handle)
+    backend.release_prefetch_request.assert_called_once_with(handle)
+    cache.insert.assert_not_called()
+    cache.dec_lock_ref.assert_called_once()
+    assert handle not in wrapper.device_prefetches
+    if stop == "replace":
+        assert req.cache_request_handle in wrapper.device_prefetches
+    assert wrapper.device_prefetch_size(PoolName.KV) == 0
+    if stage == "load":
+        assert (
+            component.update_external_linker_load.call_args.args[0]
+            == ExternalLinkerLoadPhase.ABORT
+        )
+    else:
+        wrapper._build_load_transfers.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "lookup_declined",
+        "lookup_failed",
+        "no_common_pages",
+        "allocation_declined",
+        "load_declined",
+        "load_failed",
+    ],
+)
+def test_request_prefetch_unsuccessful_outcomes(outcome):
+    wrapper, cache, req, lookup, load, _ = _async_prefetch_case(request_aware=True)
+    backend = wrapper.cache_linker
+    if outcome == "lookup_declined":
+        backend.submit_prefetch_lookup.return_value = None
+    elif outcome == "lookup_failed":
+        lookup.set_exception(RuntimeError("lookup failed"))
+    else:
+        lookup.set_result([1])
+        if outcome == "no_common_pages":
+
+            def reject_prefix(value, op):
+                if value.numel() > 1:
+                    value.zero_()
+
+            cache._all_reduce_attn_groups = reject_prefix
+        elif outcome == "allocation_declined":
+            wrapper._build_load_transfers.return_value = ([], False, None)
+        elif outcome == "load_declined":
+            backend.prefetch_request.return_value = None
+        else:
+            load.set_exception(RuntimeError("load failed"))
+
+    wrapper.prefetch(req)
+    wrapper.check_prefetch_events()
+    wrapper.check_prefetch_events()
+    if outcome == "lookup_declined":
+        backend.cancel_prefetch_request.assert_not_called()
+        backend.release_prefetch_request.assert_not_called()
+    else:
+        backend.release_prefetch_request.assert_called_once_with(
+            req.cache_request_handle
+        )
+    cache.insert.assert_not_called()
+    assert not wrapper.device_prefetches
+    assert not wrapper.prefetch_holds
+
+
+@pytest.mark.parametrize("async_lookup", [False, True])
+def test_device_prefetch_preserves_legacy_lookup_fallback(async_lookup):
+    wrapper, cache, req, _, load, _ = _async_prefetch_case()
+    backend = wrapper.cache_linker
+    backend.prefetch_async_lookup = async_lookup
+    backend.submit_lookup = UnifiedCacheLinker.submit_lookup.__get__(backend)
+    backend.restorable = [1]
+    wrapper = UnifiedCacheLinkerWrapper(cache, backend)
+    component = cache._components_tuple[0]
+    transfer = component.build_external_linker_transfer.return_value
+    transfer.device_indices = torch.tensor([10, 11])
+    wrapper.prefetch(req)
+    load.set_result(True)
+    wrapper.check_prefetch_events()
+    cache.insert.assert_called_once()
+    assert not wrapper.prefetch_holds
 
 
 def test_device_prefetch_waits_for_all_ranks_before_allocating_and_publishing():
