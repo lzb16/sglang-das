@@ -3901,7 +3901,8 @@ class ServerArgs:
         "JSON object string, or '@' followed by a JSON/YAML/TOML config file. "
         "For Mooncake, memory_replica_num and dfs_replica_num control write placement. "
         "Set load_mode to prefetch for device prefetch, and prefetch_async_lookup "
-        "to true for asynchronous lookup. The prefetch_policy is best_effort, "
+        "to true for asynchronous lookup with device or DFS host prefetch. "
+        "The prefetch_policy is best_effort, "
         "wait_complete or timeout.",
         NS("memory"),
     ] = None

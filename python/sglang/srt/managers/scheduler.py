@@ -2318,6 +2318,31 @@ class Scheduler(
                     "Failed to record waiting-queue prefetch event.", exc_info=True
                 )
 
+    def _enqueue_bg_prefetch_job(self, job, room) -> None:
+        if self._bg_prefetch_rooms is not None:
+            self._bg_prefetch_rooms[job.rid] = room
+        if DAS_PREFETCH_TRACE_ENABLED:
+            trace_disagg_prefill(
+                "bg_prefetch_job_enqueue_start",
+                job.rid,
+                room,
+                self.ps.tp_rank,
+                requested_epoch=self._bg_requested_epoch,
+                completed_epoch=self._bg_completed_epoch,
+            )
+        self._bg_prefetch_jobs.put(job)
+        self._log_waiting_queue_prefetch_event("enqueued")
+        if DAS_PREFETCH_TRACE_ENABLED:
+            trace_disagg_prefill(
+                "bg_prefetch_job_enqueued",
+                job.rid,
+                room,
+                self.ps.tp_rank,
+                requested_epoch=self._bg_requested_epoch,
+                completed_epoch=self._bg_completed_epoch,
+                queue_size=self._bg_prefetch_jobs.qsize(),
+            )
+
     def _all_reduce_bg_prefetch_groups(
         self,
         tensor: torch.Tensor,
@@ -3468,6 +3493,11 @@ class Scheduler(
             and not is_retracted
             and req.prefill_attempt_count == 0
         ):
+            if getattr(linker, "prefetch_async_lookup", False) is True:
+                req.init_next_round_input(
+                    self.tree_cache, cow_mamba=False, defer_external_lookup=True
+                )
+                return
             if DAS_PREFETCH_TRACE_ENABLED:
                 trace_disagg_prefill(
                     "radix_lookup_start",
@@ -3506,29 +3536,7 @@ class Scheduler(
                     transfer_count=(len(job.transfers) if job is not None else 0),
                 )
             if job is not None:
-                if self._bg_prefetch_rooms is not None:
-                    self._bg_prefetch_rooms[job.rid] = req.bootstrap_room
-                if DAS_PREFETCH_TRACE_ENABLED:
-                    trace_disagg_prefill(
-                        "bg_prefetch_job_enqueue_start",
-                        job.rid,
-                        req.bootstrap_room,
-                        self.ps.tp_rank,
-                        requested_epoch=self._bg_requested_epoch,
-                        completed_epoch=self._bg_completed_epoch,
-                    )
-                self._bg_prefetch_jobs.put(job)
-                self._log_waiting_queue_prefetch_event("enqueued")
-                if DAS_PREFETCH_TRACE_ENABLED:
-                    trace_disagg_prefill(
-                        "bg_prefetch_job_enqueued",
-                        job.rid,
-                        req.bootstrap_room,
-                        self.ps.tp_rank,
-                        requested_epoch=self._bg_requested_epoch,
-                        completed_epoch=self._bg_completed_epoch,
-                        queue_size=self._bg_prefetch_jobs.qsize(),
-                    )
+                self._enqueue_bg_prefetch_job(job, req.bootstrap_room)
 
         if self.enable_hicache_storage:
             req.init_next_round_input(self.tree_cache, cow_mamba=False)
@@ -4198,11 +4206,25 @@ class Scheduler(
         device_prefetch = getattr(linker, "load_mode", None) == "prefetch"
         waiting_queue_prefetch_states = None
         if self.enable_waiting_queue_dfs_prefetch:
-            waiting_queue_prefetch_states = (
-                self.tree_cache.get_waiting_queue_prefetch_admission_states(
-                    [req.rid for req in self.waiting_queue]
+            rids = [req.rid for req in self.waiting_queue]
+            if getattr(linker, "prefetch_async_lookup", False) is True:
+                rooms = (
+                    {req.rid: req.bootstrap_room for req in self.waiting_queue}
+                    if DAS_PREFETCH_TRACE_ENABLED
+                    else {}
                 )
-            )
+                waiting_queue_prefetch_states = (
+                    self.tree_cache.get_waiting_queue_prefetch_admission_states(
+                        rids,
+                        enqueue_prefetch=lambda job: self._enqueue_bg_prefetch_job(
+                            job, rooms.get(job.rid)
+                        ),
+                    )
+                )
+            else:
+                waiting_queue_prefetch_states = (
+                    self.tree_cache.get_waiting_queue_prefetch_admission_states(rids)
+                )
 
         if self.enable_priority_preemption or self.is_hybrid_swa:
             # Reset batch_is_full to try preemption with a prefill adder.

@@ -9,8 +9,9 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle, MatchResult
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
 )
@@ -457,3 +458,71 @@ def test_mooncake_async_lookup_runs_outside_the_submitting_thread():
         linker.lookup_thread.join(timeout=5)
     assert not linker.lookup_thread.is_alive()
     assert linker.lookup_queue.unfinished_tasks == 0
+
+
+@pytest.mark.parametrize("pages, submitted", [(0, False), (1, False), (1, True)])
+def test_layer_wise_host_prefetch_uses_async_lookup_result(pages, submitted):
+    peer_ready = False
+
+    def reduce(tensor, op):
+        if tensor.ndim == 2 and not peer_ready:
+            tensor[:, 2] = 0
+
+    full = SimpleNamespace(
+        build_external_linker_transfer=lambda phase, node, hashes: PoolTransfer(
+            name=PoolName.KV, keys=list(hashes)
+        )
+    )
+    cache = _cache_for_wrapper(
+        _components_tuple=(full,),
+        page_size=2,
+        tree_core=SimpleNamespace(enable_external_cache_linker=False, is_eagle=False),
+        _all_reduce_attn_groups=reduce,
+    )
+    backend = _FakeLinker()
+    backend.prefetch_async_lookup = True
+    backend.waiting_queue_prefetch_enabled = lambda: True
+    backend.get_host_prefetch_status = (
+        lambda rid: "no_prefetch_needed" if submitted else None
+    )
+    lookup = Future()
+    backend.submit_lookup = MagicMock(return_value=lookup)
+    backend.lookup = MagicMock(side_effect=AssertionError("synchronous lookup"))
+    wrapper = UnifiedCacheLinkerWrapper(cache, backend)
+    req = SimpleNamespace(rid="host-prefetch")
+    key = RadixKey(array("q", [1, 2, 3, 4]))
+    result = MatchResult(
+        device_indices=torch.empty(0, dtype=torch.int64),
+        last_device_node=0,
+        last_host_node=0,
+        best_match_node=0,
+    )
+
+    assert wrapper.load_mode == "layer_wise"
+    assert wrapper.match(key, req, result, defer_external_lookup=True) is result
+    backend.submit_lookup.assert_called_once()
+    assert wrapper.get_host_prefetch_admission_state(req.rid) == "pending"
+    lookup.set_result([pages] if pages else [])
+    assert wrapper.poll_host_prefetch_lookups([req.rid]) == []
+
+    peer_ready = True
+    jobs = wrapper.poll_host_prefetch_lookups([req.rid])
+    assert len(jobs) == pages
+    if jobs:
+        assert len(jobs[0].transfers[0].keys) == pages
+        assert wrapper.get_host_prefetch_admission_state(req.rid) == "pending"
+        # Both Host reuse and a declined transfer reuse the completed lookup.
+        assert wrapper.complete_host_prefetch_submission(jobs[0], submitted) == submitted
+    assert wrapper.match(key, req, result).host_hit_length == pages * cache.page_size
+    backend.lookup.assert_not_called()
+    assert not wrapper.pending_host_lookups
+    assert not wrapper.device_prefetches
+
+    req.rid = "cancelled-host-prefetch"
+    lookup = Future()
+    assert lookup.set_running_or_notify_cancel()
+    backend.submit_lookup.return_value = lookup
+    wrapper.match(key, req, result, defer_external_lookup=True)
+    wrapper.release_request(req.rid)
+    lookup.set_result([1])
+    assert wrapper.poll_host_prefetch_lookups([req.rid]) == []

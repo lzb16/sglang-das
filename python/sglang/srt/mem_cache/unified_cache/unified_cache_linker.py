@@ -26,6 +26,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+from hashlib import blake2b
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import msgspec
@@ -293,6 +294,12 @@ class PreparedHostPrefetch(NamedTuple):
     cancelled: threading.Event
 
 
+class _HostPrefetchLookup(NamedTuple):
+    candidate: ExternalCacheHitMarker
+    future: Future[list[int]] | None
+    digest: int
+
+
 class _PendingOffload(NamedTuple):
     lock_node_id: NodeId
     lock_params: DecLockRefParams
@@ -343,6 +350,8 @@ class UnifiedCacheLinkerWrapper:
         )
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
+        self.pending_host_lookups: dict[str, _HostPrefetchLookup] = {}
+        self.host_lookup_results: dict[str, tuple[ExternalCacheHitMarker, int]] = {}
         # Waiting-queue prefetches retain the original hit until admission can
         # rematch it. The backend owns the private session and readiness state.
         self.host_prefetch_hits: dict[str, ExternalCacheHitMarker] | None = (
@@ -403,7 +412,10 @@ class UnifiedCacheLinkerWrapper:
     def get_host_prefetch_admission_state(self, rid: str) -> str:
         if not self._waiting_queue_prefetch_enabled:
             return "not_tracked"
-        if rid in self.pending_host_prefetch_submissions:
+        if (
+            rid in self.pending_host_lookups
+            or rid in self.pending_host_prefetch_submissions
+        ):
             return "pending"
         tracked = rid in self.host_prefetch_hits
         status = self.cache_linker.get_host_prefetch_status(rid)
@@ -421,6 +433,9 @@ class UnifiedCacheLinkerWrapper:
         self.hit_markers.pop(rid, None)
         if not self._waiting_queue_prefetch_enabled:
             return
+        lookup = self.pending_host_lookups.pop(rid, None)
+        if lookup is not None and lookup.future is not None:
+            lookup.future.cancel()
         tracked = self.host_prefetch_hits.pop(rid, None) is not None
         pending = self.pending_host_prefetch_submissions.pop(rid, None)
         if pending is not None:
@@ -428,9 +443,125 @@ class UnifiedCacheLinkerWrapper:
         if tracked or pending is not None:
             self.cache_linker.cancel_host_prefetch(rid)
 
+    def _clear_host_lookups(self) -> None:
+        for lookup in self.pending_host_lookups.values():
+            if lookup.future is not None:
+                lookup.future.cancel()
+        self.pending_host_lookups.clear()
+        self.host_lookup_results.clear()
+
+    def _same_host_lookup(
+        self,
+        candidate: ExternalCacheHitMarker,
+        key: RadixKey,
+        start: int,
+        hashes: list[str],
+    ) -> bool:
+        previous = candidate.prefix_key
+        current = key[: start + len(hashes) * self.cache.page_size]
+        return (
+            candidate.device_hit_len == start
+            and candidate.tail_hashes == hashes
+            and previous.extra_key == current.extra_key
+            and previous.cache_salt == current.cache_salt
+            and previous.is_bigram == current.is_bigram
+            and previous.raw_token_ids() == current.raw_token_ids()
+        )
+
+    def _submit_host_lookup(
+        self, rid: str, candidate: ExternalCacheHitMarker, transfers: list[PoolTransfer]
+    ) -> None:
+        if (
+            rid in self.pending_host_lookups
+            or rid in self.pending_host_prefetch_submissions
+        ):
+            return
+        self.host_lookup_results.pop(rid, None)
+        try:
+            future = self.cache_linker.submit_lookup(rid, transfers)
+        except Exception:
+            logger.warning(
+                "Mooncake Host prefetch lookup submission failed", exc_info=True
+            )
+            future = None
+        plan = candidate.prefix_key
+        digest_data = (
+            rid,
+            candidate.device_hit_len,
+            candidate.tail_hashes,
+            plan.extra_key,
+            plan.cache_salt,
+            plan.is_bigram,
+        )
+        digest = int.from_bytes(
+            blake2b(repr(digest_data).encode(), digest_size=8).digest(), "big"
+        ) >> 1
+        self.pending_host_lookups[rid] = _HostPrefetchLookup(candidate, future, digest)
+
+    def poll_host_prefetch_lookups(
+        self, rids: Sequence[str]
+    ) -> list[PreparedHostPrefetch]:
+        lookups = [self.pending_host_lookups.get(rid) for rid in rids]
+        # Agree on presence, readiness and the lookup plan before intersecting
+        # prefix hits. The latter reduction can have a different size per plan.
+        states = torch.tensor(
+            [
+                (
+                    1,
+                    -1,
+                    int(lookup.future is None or lookup.future.done()),
+                    int(lookup.future is not None),
+                    lookup.digest,
+                    -lookup.digest,
+                )
+                if lookup is not None
+                else (0, 0, 0, 0, 0, 0)
+                for lookup in lookups
+            ],
+            dtype=torch.int64,
+        )
+        self.cache._all_reduce_attn_groups(states, torch.distributed.ReduceOp.MIN)
+        jobs = []
+        for rid, (present, neg_any_present, ready, accepted, digest, neg_digest) in zip(
+            rids, states.tolist()
+        ):
+            if not neg_any_present:
+                continue
+            if not present or digest != -neg_digest:
+                self.cancel_waiting_queue_prefetch(rid)
+                continue
+            if not ready:
+                continue
+            candidate, future, _ = self.pending_host_lookups.pop(rid)
+            if not accepted:
+                # Fall back to the regular match if a rank could not submit.
+                continue
+            assert future is not None
+            try:
+                restorable = future.result()
+            except Exception:
+                logger.warning("Mooncake Host prefetch lookup failed", exc_info=True)
+                restorable = []
+            pages = self._sync_restorable_prefix(
+                restorable, num_pages=len(candidate.tail_hashes), device_hit_pages=0
+            )
+            self.host_lookup_results[rid] = (candidate, pages)
+            if pages:
+                end = candidate.device_hit_len + pages * self.cache.page_size
+                hit = candidate._replace(
+                    tail_hashes=candidate.tail_hashes[:pages],
+                    prefix_key=candidate.prefix_key[:end],
+                )
+                jobs.append(self._prepare_host_prefetch(rid, hit))
+        return jobs
+
     def prepare_host_prefetch(self, req: Req) -> PreparedHostPrefetch:
         """Build a request-local snapshot without issuing any collectives."""
-        hit = self.hit_markers.get(req.rid)
+        return self._prepare_host_prefetch(req.rid, self.hit_markers.get(req.rid))
+
+    def _prepare_host_prefetch(
+        self, rid: str, hit: ExternalCacheHitMarker | None
+    ) -> PreparedHostPrefetch:
         transfers = []
         locally_eligible = hit is not None
         if hit is not None:
@@ -459,14 +590,14 @@ class UnifiedCacheLinkerWrapper:
                 locally_eligible = False
 
         job = PreparedHostPrefetch(
-            rid=req.rid,
+            rid=rid,
             locally_eligible=locally_eligible,
             transfers=tuple(transfers),
             cache_linker=self.cache_linker,
             cancelled=threading.Event(),
         )
         if hit is not None:
-            self.pending_host_prefetch_submissions[req.rid] = (job, hit)
+            self.pending_host_prefetch_submissions[rid] = (job, hit)
         return job
 
     def complete_host_prefetch_submission(
@@ -529,11 +660,24 @@ class UnifiedCacheLinkerWrapper:
         return True
 
     def has_pending_operations(self) -> bool:
-        return bool(self.device_prefetches or self.pending_loads or self.pending_offloads)
+        return bool(
+            self.device_prefetches
+            or self.prefetch_holds
+            or self.pending_host_lookups
+            or self.pending_loads
+            or self.pending_offloads
+        )
 
     # ---- match: probe the remote store and report host_hit_length ----
 
-    def match(self, key: RadixKey, req: Req, result: MatchResult) -> MatchResult:
+    def match(
+        self,
+        key: RadixKey,
+        req: Req,
+        result: MatchResult,
+        *,
+        defer_external_lookup: bool = False,
+    ) -> MatchResult:
         if self.load_mode == "prefetch":
             return result
         cache = self.cache
@@ -627,10 +771,23 @@ class UnifiedCacheLinkerWrapper:
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
         if known_hit_len is None:
+            if defer_external_lookup:
+                candidate = ExternalCacheHitMarker(
+                    list(tail_hashes),
+                    device_hit_len,
+                    key[: device_hit_len + len(tail_hashes) * page],
+                )
+                self._submit_host_lookup(req.rid, candidate, lookup_transfers)
+                return result
+            completed = self.host_lookup_results.pop(req.rid, None)
+            if completed is not None and self._same_host_lookup(
+                completed[0], key, device_hit_len, tail_hashes
+            ):
+                restorable = [completed[1]] if completed[1] else []
+            else:
+                restorable = self.cache_linker.lookup(req.rid, lookup_transfers)
             hit_pages = self._sync_restorable_prefix(
-                self.cache_linker.lookup(req.rid, lookup_transfers),
-                num_pages=len(tail_hashes),
-                device_hit_pages=0,
+                restorable, num_pages=len(tail_hashes), device_hit_pages=0
             )
             if cache.pp_size > 1:
                 req.external_cache_hit_length = device_hit_len + hit_pages * page
@@ -1693,6 +1850,7 @@ class UnifiedCacheLinkerWrapper:
 
     def reset(self) -> None:
         self._discard_device_prefetches()
+        self._clear_host_lookups()
         if self.pending_host_prefetch_submissions is not None:
             for job, _hit in self.pending_host_prefetch_submissions.values():
                 job.cancelled.set()
@@ -1724,6 +1882,7 @@ class UnifiedCacheLinkerWrapper:
             for request in self.device_prefetches.keys() | self.prefetch_holds.keys():
                 if request.rid == rid:
                     self.release_device_prefetch(request)
+        self.host_lookup_results.pop(rid, None)
         # failed_chains is deliberately untouched: the chain outlives the
         # request's linker state, and cache_finished_req is what frees it.
         if self._waiting_queue_prefetch_enabled:
@@ -1740,6 +1899,7 @@ class UnifiedCacheLinkerWrapper:
 
     def close(self) -> None:
         self._discard_device_prefetches()
+        self._clear_host_lookups()
         self.cache_linker.close()
         self._release_device_prefetches()
         self._release_pending_locks()

@@ -387,7 +387,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_results: Queue[bool] = Queue()
         self.stats = {"lookup": 0, "load": 0, "offload": 0}
         self.lookup_thread = None
-        if self.load_mode == "prefetch" and self.prefetch_async_lookup:
+        if self.prefetch_async_lookup and (
+            self.load_mode == "prefetch" or self.host_prefetch_enabled
+        ):
             self.lookup_queue: Queue[
                 tuple[Future[list[int]], str, list[PoolTransfer]] | None
             ] = Queue()

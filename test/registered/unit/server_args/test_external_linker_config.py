@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 from sglang.srt.arg_groups.arg_utils import namespace_of
+from sglang.srt.mem_cache.unified_cache.linker_config import parse_linker_load_options
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -35,6 +36,14 @@ class TestExternalLinkerConfig(unittest.TestCase):
             list(inspect.signature(ServerArgs).parameters)[-1],
             "unified_cache_external_linker_config",
         )
+
+    def test_async_lookup_can_use_layer_wise_load(self):
+        config = {"prefetch_async_lookup": True, "dfs_replica_num": 1}
+        self.assertEqual(
+            parse_linker_load_options(config),
+            ("layer_wise", "timeout", True, {"dfs_replica_num": 1}),
+        )
+        self.assertTrue(config["prefetch_async_lookup"])
 
     def test_config_requires_external_linker(self):
         args = SimpleNamespace(

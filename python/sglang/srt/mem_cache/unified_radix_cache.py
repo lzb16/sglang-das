@@ -6,7 +6,7 @@ import threading
 import time
 from dataclasses import replace
 from queue import Queue
-from typing import TYPE_CHECKING, Iterator, NamedTuple, Optional, Sequence, TypeVar
+from typing import TYPE_CHECKING, Callable, Iterator, NamedTuple, Optional, Sequence, TypeVar
 
 import torch
 
@@ -566,8 +566,16 @@ class UnifiedRadixCache(BasePrefixCache):
             result = component.finalize_match_result_in_cache(params, result)
         # Finalizers must not emit actions; the walk's were applied above.
         assert not result.cache_actions
-        if self.linker is not None and params.req is not None:
-            result = self.linker.match(params.key, params.req, result)
+        if (
+            self.linker is not None
+            and params.req is not None
+        ):
+            if params.defer_external_lookup:
+                result = self.linker.match(
+                    params.key, params.req, result, defer_external_lookup=True
+                )
+            else:
+                result = self.linker.match(params.key, params.req, result)
         return result
 
     def waiting_queue_prefetch_enabled(self) -> bool:
@@ -607,7 +615,10 @@ class UnifiedRadixCache(BasePrefixCache):
         return self.get_waiting_queue_prefetch_admission_states([rid])[rid]
 
     def get_waiting_queue_prefetch_admission_states(
-        self, rids: Sequence[str]
+        self,
+        rids: Sequence[str],
+        *,
+        enqueue_prefetch: Optional[Callable[[PreparedHostPrefetch], None]] = None,
     ) -> dict[str, str]:
         """Resolve variable local request lists in one fixed-shape collective round.
 
@@ -639,6 +650,10 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if not all_rids:
             return {}
+
+        if enqueue_prefetch is not None and self.linker is not None:
+            for job in self.linker.poll_host_prefetch_lookups(all_rids):
+                enqueue_prefetch(job)
 
         state_names = (
             "not_tracked",

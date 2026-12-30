@@ -1345,6 +1345,8 @@ class Req(ReqDllmMixin):
         self,
         tree_cache: Optional[BasePrefixCache] = None,
         cow_mamba: Optional[bool] = None,
+        *,
+        defer_external_lookup: bool = False,
     ):
         if self.is_dllm():
             self._init_fill_ids_for_dllm()
@@ -1422,6 +1424,7 @@ class Req(ReqDllmMixin):
                     # prefix; the key_limit above leaves one SWA window to
                     # re-prefill into this request's ring.
                     return_full_match=bool(reprefill_tail),
+                    defer_external_lookup=defer_external_lookup,
                 )
             )
             if envs.SGLANG_RADIX_FORCE_MISS.get():

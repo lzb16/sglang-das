@@ -119,6 +119,8 @@ class TestReleaseFreesThePrefetch(CustomTestCase):
         wrapper.host_prefetch_hits = {"r": hit}
         wrapper.pending_host_prefetch_submissions = {}
         wrapper.pending_loads = {}
+        wrapper.pending_host_lookups = {}
+        wrapper.host_lookup_results = {}
         return wrapper
 
     def test_completed_prefetch_frees_its_slot_and_session(self):
@@ -231,6 +233,8 @@ class TestReleaseAcrossBackgroundSubmitStages(CustomTestCase):
             cancelled=threading.Event(),
         )
         wrapper.pending_host_prefetch_submissions = {"r": (self.job, hit)}
+        wrapper.pending_host_lookups = {}
+        wrapper.host_lookup_results = {}
         self.wrapper = wrapper
 
     def tearDown(self):

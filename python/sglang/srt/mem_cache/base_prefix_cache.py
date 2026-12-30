@@ -65,6 +65,7 @@ class MatchPrefixParams:
     # donation intentionally leaves SWA tombstones while retaining reusable
     # full-attention pages.
     return_full_match: bool = False
+    defer_external_lookup: bool = False
 
 
 @dataclasses.dataclass
