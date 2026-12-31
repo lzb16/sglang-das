@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     ExternalLinkerLoadPhase,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    PrefetchContext,
     UnifiedCacheLinker,
     UnifiedCacheLinkerWrapper,
 )
@@ -442,7 +443,14 @@ def test_mooncake_async_lookup_runs_outside_the_submitting_thread():
     )
     linker.lookup_thread.start()
     try:
-        future = linker.submit_lookup("first", [])
+        context = PrefetchContext(
+            request=CacheRequestHandle("first", 0),
+            token_ids=b"",
+            local_hit_tokens=0,
+            max_restore_tokens=0,
+            page_size=2,
+        )
+        future = linker.submit_prefetch_lookup(context, [])
         assert entered.wait(5)
         assert not future.done()
         cancelled = linker.submit_lookup("cancelled", [])
@@ -489,7 +497,7 @@ def test_layer_wise_host_prefetch_uses_async_lookup_result(pages, submitted):
     backend.submit_lookup = MagicMock(return_value=lookup)
     backend.lookup = MagicMock(side_effect=AssertionError("synchronous lookup"))
     wrapper = UnifiedCacheLinkerWrapper(cache, backend)
-    req = SimpleNamespace(rid="host-prefetch")
+    req = SimpleNamespace(rid="host-prefetch", bootstrap_room=123)
     key = RadixKey(array("q", [1, 2, 3, 4]))
     result = MatchResult(
         device_indices=torch.empty(0, dtype=torch.int64),
@@ -503,17 +511,24 @@ def test_layer_wise_host_prefetch_uses_async_lookup_result(pages, submitted):
     backend.submit_lookup.assert_called_once()
     assert wrapper.get_host_prefetch_admission_state(req.rid) == "pending"
     lookup.set_result([pages] if pages else [])
-    assert wrapper.poll_host_prefetch_lookups([req.rid]) == []
+    assert wrapper.poll_host_prefetch_lookups([req.rid], set()) == []
 
     peer_ready = True
-    jobs = wrapper.poll_host_prefetch_lookups([req.rid])
+    jobs = wrapper.poll_host_prefetch_lookups([req.rid], set())
     assert len(jobs) == pages
     if jobs:
+        assert jobs[0].bootstrap_room == req.bootstrap_room
         assert len(jobs[0].transfers[0].keys) == pages
         assert wrapper.get_host_prefetch_admission_state(req.rid) == "pending"
         # Both Host reuse and a declined transfer reuse the completed lookup.
-        assert wrapper.complete_host_prefetch_submission(jobs[0], submitted) == submitted
+        assert (
+            wrapper.complete_host_prefetch_submission(jobs[0], submitted) == submitted
+        )
     assert wrapper.match(key, req, result).host_hit_length == pages * cache.page_size
+    if pages and submitted:
+        wrapper.release_host_lookup_result(req.rid)
+        assert req.rid in wrapper.host_prefetch_hits
+    assert not wrapper.host_lookup_results
     backend.lookup.assert_not_called()
     assert not wrapper.pending_host_lookups
     assert not wrapper.device_prefetches
@@ -525,4 +540,4 @@ def test_layer_wise_host_prefetch_uses_async_lookup_result(pages, submitted):
     wrapper.match(key, req, result, defer_external_lookup=True)
     wrapper.release_request(req.rid)
     lookup.set_result([1])
-    assert wrapper.poll_host_prefetch_lookups([req.rid]) == []
+    assert wrapper.poll_host_prefetch_lookups([req.rid], set()) == []

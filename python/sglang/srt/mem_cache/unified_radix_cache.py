@@ -6,7 +6,15 @@ import threading
 import time
 from dataclasses import replace
 from queue import Queue
-from typing import TYPE_CHECKING, Callable, Iterator, NamedTuple, Optional, Sequence, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Iterable,
+    Iterator,
+    NamedTuple,
+    Optional,
+    Sequence,
+    TypeVar,
+)
 
 import torch
 
@@ -614,18 +622,13 @@ class UnifiedRadixCache(BasePrefixCache):
         """Return one rank-wide admission state for a queued DFS prefetch."""
         return self.get_waiting_queue_prefetch_admission_states([rid])[rid]
 
-    def get_waiting_queue_prefetch_admission_states(
-        self,
-        rids: Sequence[str],
-        *,
-        enqueue_prefetch: Optional[Callable[[PreparedHostPrefetch], None]] = None,
-    ) -> dict[str, str]:
-        """Resolve variable local request lists in one fixed-shape collective round.
+    def _gather_host_prefetch_rids(self, rids: Iterable[str]) -> list[str]:
+        all_rids = list(dict.fromkeys(rids))
+        has_rids = torch.tensor([int(bool(all_rids))], dtype=torch.int)
+        self._all_reduce_attn_groups(has_rids, torch.distributed.ReduceOp.MAX)
+        if int(has_rids.item()) == 0:
+            return []
 
-        The request-id union and state matrix make this safe when ranks have
-        different waiting-queue lengths, including an empty queue on some
-        ranks. This method remains scheduler-thread only.
-        """
         groups = []
         for group in (self.attn_cp_group, self.attn_tp_group):
             if group is not None and torch.distributed.get_world_size(group=group) > 1:
@@ -633,27 +636,29 @@ class UnifiedRadixCache(BasePrefixCache):
         if not groups and self.tp_world_size > 1:
             groups.append(self.tp_group)
 
-        all_rids = list(dict.fromkeys(rids))
-        has_rids = torch.tensor([int(bool(all_rids))], dtype=torch.int)
-        self._all_reduce_attn_groups(
-            has_rids, torch.distributed.ReduceOp.MAX
-        )
-        if int(has_rids.item()) == 0:
-            return {}
-
         for group in groups:
             gathered = [None] * torch.distributed.get_world_size(group=group)
             torch.distributed.all_gather_object(gathered, all_rids, group=group)
-            all_rids = sorted(
-                {rid for rank_rids in gathered for rid in rank_rids}
-            )
+            all_rids = sorted({rid for rank_rids in gathered for rid in rank_rids})
+        return all_rids
+
+    def poll_external_linker_host_lookups(
+        self, waiting_rids: Iterable[str]
+    ) -> list[PreparedHostPrefetch]:
+        """Advance submitted lookups, including during PD bootstrap."""
+        rids = self._gather_host_prefetch_rids(self.linker.pending_host_lookups)
+        if not rids:
+            return []
+        return self.linker.poll_host_prefetch_lookups(rids, set(waiting_rids))
+
+    def get_waiting_queue_prefetch_admission_states(
+        self, rids: Sequence[str]
+    ) -> dict[str, str]:
+        """Resolve admission for variable local waiting queues on the scheduler thread."""
+        all_rids = self._gather_host_prefetch_rids(rids)
 
         if not all_rids:
             return {}
-
-        if enqueue_prefetch is not None and self.linker is not None:
-            for job in self.linker.poll_host_prefetch_lookups(all_rids):
-                enqueue_prefetch(job)
 
         state_names = (
             "not_tracked",

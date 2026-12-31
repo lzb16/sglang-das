@@ -117,6 +117,8 @@ class SchedulerMultiplexMixin:
                 set_pdmux_status(False)
                 recv_reqs = self.request_receiver.recv_requests()
                 self.process_input_requests(recv_reqs)
+                if self._async_host_lookup_enabled:
+                    self._begin_scheduler_iteration()
                 running_batch = self.running_batch
 
             with torch.cuda.stream(prefill_stream):

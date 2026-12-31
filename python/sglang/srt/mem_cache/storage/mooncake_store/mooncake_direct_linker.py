@@ -12,6 +12,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     PoolName,
@@ -30,11 +31,12 @@ from sglang.srt.mem_cache.storage.mooncake_store.compat import (
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
     DFS_BATCH_GET_TIMEOUT,
 )
+from sglang.srt.mem_cache.unified_cache.linker_config import parse_linker_load_options
 from sglang.srt.mem_cache.unified_cache.linker_fault_injection import (
     arm_load_failure_injection,
 )
-from sglang.srt.mem_cache.unified_cache.linker_config import parse_linker_load_options
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    PrefetchContext,
     UnifiedCacheLinker,
 )
 from sglang.srt.observability.metrics_collector import (
@@ -241,6 +243,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.prefetch_async_lookup,
             extra_config,
         ) = parse_linker_load_options(extra_config)
+        self.request_prefetch = (
+            self.load_mode == "prefetch" and self.prefetch_async_lookup
+        )
         if self.load_mode == "prefetch":
             if params.pp_size > 1:
                 raise ValueError("External linker device prefetch requires pp_size=1.")
@@ -676,6 +681,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         future: Future[list[int]] = Future()
         self.lookup_queue.put((future, rid, list(transfers)))
         return future
+
+    def submit_prefetch_lookup(
+        self, context: PrefetchContext, transfers: list[PoolTransfer]
+    ) -> Future[list[int]] | None:
+        return self.submit_lookup(context.request.rid, transfers)
+
+    def prefetch_request(
+        self, request: CacheRequestHandle, transfers: list[PoolTransfer]
+    ) -> Future[bool] | None:
+        return self.prefetch(transfers)
 
     def lookup_thread_func(self) -> None:
         while True:

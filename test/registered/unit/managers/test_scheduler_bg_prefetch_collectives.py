@@ -6,8 +6,9 @@ import socket
 import threading
 import time
 import unittest
+from array import array
 from contextlib import nullcontext
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -21,8 +22,11 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.distributed.parallel_state import create_custom_parallel_group
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    ExternalCacheHitMarker,
     PreparedHostPrefetch,
+    UnifiedCacheLinkerWrapper,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.managers.scheduler import Scheduler
@@ -232,6 +236,71 @@ def _distributed_round_worker(rank, world_size, port):
                 f"single_rid_control_ms={request_ms.item():.3f}"
             )
 
+        # Keep the request outside waiting_queue throughout bootstrap. The
+        # scheduler must advance its lookup even on ranks with nothing local.
+        wrapper = UnifiedCacheLinkerWrapper.__new__(UnifiedCacheLinkerWrapper)
+        wrapper.cache = cache
+        wrapper.cache_linker = linker
+        wrapper.pending_host_lookups = {}
+        wrapper.pending_host_prefetch_submissions = {}
+        wrapper.host_lookup_results = {}
+        wrapper.host_prefetch_hits = {}
+        wrapper.hit_markers = {}
+        wrapper._waiting_queue_prefetch_enabled = True
+        cache._components_tuple = ()
+        cache.linker = wrapper
+        cache.page_size = 2
+        lookup = Future()
+        linker.submit_lookup = lambda rid, transfers: lookup
+        req = SimpleNamespace(rid="bootstrapping", bootstrap_room=123)
+        candidate = ExternalCacheHitMarker(
+            prefix_key=RadixKey(array("q", [1, 2])),
+            tail_hashes=["page"],
+            device_hit_len=0,
+        )
+
+        scheduler.tree_cache = cache
+        scheduler.waiting_queue = []
+        scheduler.enable_waiting_queue_dfs_prefetch = True
+        scheduler._async_host_lookup_enabled = True
+        scheduler._bg_prefetch_rooms = {}
+        scheduler._bg_requested_epoch = 0
+        scheduler._log_waiting_queue_prefetch_event = lambda event: None
+        scheduler._request_bg_prefetch_epoch = scheduler._run_bg_prefetch_round
+
+        if rank == 0:
+            wrapper._submit_host_lookup(req, candidate, [])
+            lookup.set_result([1])
+        scheduler._begin_scheduler_iteration()
+        assert scheduler._bg_prefetch_acks.empty()
+        assert req.rid not in linker.cancelled
+
+        if rank != 0:
+            wrapper._submit_host_lookup(req, candidate, [])
+        scheduler._begin_scheduler_iteration()
+        assert scheduler._bg_prefetch_acks.empty()
+
+        if rank != 0:
+            lookup.set_result([1])
+        scheduler._begin_scheduler_iteration()
+        assert linker.submissions[-1] == req.rid
+        assert scheduler._bg_prefetch_rooms[req.rid] == req.bootstrap_room
+        assert scheduler.waiting_queue == []
+        scheduler._drain_bg_prefetch_acks()
+        assert req.rid in wrapper.host_prefetch_hits
+        assert not wrapper.pending_host_lookups
+
+        # Once any rank reaches admission, a missing peer falls back instead
+        # of leaving the ready request pending indefinitely.
+        req.rid = "missing-peer"
+        if rank == 0:
+            wrapper._submit_host_lookup(req, candidate, [])
+            scheduler.waiting_queue.append(req)
+        scheduler._begin_scheduler_iteration()
+        assert not wrapper.pending_host_lookups
+        assert req.rid not in wrapper.host_lookup_results
+        assert req.rid not in linker.submissions
+
         # A request that appears only after DSPARK's non-overlap forward has
         # started must reach scheduler-owned lookup before that forward returns.
         ingress_group = create_custom_parallel_group(ranks, backend="gloo")
@@ -285,6 +354,7 @@ def _distributed_round_worker(rank, world_size, port):
 
         ingress_scheduler = Scheduler.__new__(Scheduler)
         ingress_scheduler.enable_waiting_queue_dfs_prefetch = True
+        ingress_scheduler._async_host_lookup_enabled = False
         ingress_scheduler._forward_ingress_enabled = True
         ingress_scheduler._bg_error = None
         ingress_scheduler.forward_ct = 0

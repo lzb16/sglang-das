@@ -2417,6 +2417,13 @@ class Scheduler(
         if not self.enable_waiting_queue_dfs_prefetch:
             return
         self._drain_bg_prefetch_acks()
+        if self._async_host_lookup_enabled:
+            # Submit ready jobs this epoch even if PD bootstrap is still pending.
+            jobs = self.tree_cache.poll_external_linker_host_lookups(
+                req.rid for req in self.waiting_queue
+            )
+            for job in jobs:
+                self._enqueue_bg_prefetch_job(job, job.bootstrap_room)
         self._request_bg_prefetch_epoch()
 
     @scheduler_nvtx_method("scheduler.process_input_requests")
@@ -3395,7 +3402,7 @@ class Scheduler(
     def _resolve_prefetch_startup_switches(
         self, group: Optional[torch.distributed.ProcessGroup]
     ) -> Tuple[bool, bool]:
-        """Agree on (prefetch, forward ingress) before any prefetch group exists.
+        """Agree on prefetch, forward ingress and async lookup before group creation.
 
         create_custom_parallel_group gathers on the whole world, so every
         scheduler rank joins this one reduction unconditionally: a rank whose
@@ -3417,6 +3424,10 @@ class Scheduler(
             and self.tree_cache.waiting_queue_prefetch_enabled()
         )
         prefetch_local = self._waiting_queue_prefetch_configured() and linker_prefetch
+        linker = getattr(self.tree_cache, "linker", None)
+        async_lookup_local = (
+            prefetch_local and getattr(linker, "prefetch_async_lookup", False) is True
+        )
         # Forward ingress matches (and may split) radix nodes while the
         # forward runs; KV canary's sweep walks them from the forward thread.
         ingress_local = (
@@ -3444,6 +3455,7 @@ class Scheduler(
                 int(final_poll_on),
                 -int(final_poll_on),
                 int(final_poll_valid),
+                int(async_lookup_local),
             ],
             dtype=torch.int64,
         )
@@ -3451,9 +3463,14 @@ class Scheduler(
             torch.distributed.all_reduce(
                 flags, op=torch.distributed.ReduceOp.MIN, group=group
             )
-        prefetch, ingress, final_poll_min, neg_final_poll_max, final_poll_valid = (
-            int(value) for value in flags
-        )
+        (
+            prefetch,
+            ingress,
+            final_poll_min,
+            neg_final_poll_max,
+            final_poll_valid,
+            async_lookup,
+        ) = flags.tolist()
         if not final_poll_valid or final_poll_min != -neg_final_poll_max:
             raise ValueError(
                 "SGLANG_MOONCAKE_FINAL_POLL_TIMEOUT_MS must be valid and either "
@@ -3465,6 +3482,12 @@ class Scheduler(
         )
 
         enabled = bool(prefetch)
+        self._async_host_lookup_enabled = enabled and bool(async_lookup)
+        if enabled and async_lookup_local and not async_lookup:
+            logger.warning(
+                "Waiting-queue DFS prefetch uses synchronous lookup because "
+                "another rank has asynchronous lookup disabled."
+            )
         if linker_prefetch and not enabled:
             # Before any job exists: keep the linker consistent with the world.
             self.tree_cache.disable_waiting_queue_prefetch()
@@ -3493,7 +3516,7 @@ class Scheduler(
             and not is_retracted
             and req.prefill_attempt_count == 0
         ):
-            if getattr(linker, "prefetch_async_lookup", False) is True:
+            if self._async_host_lookup_enabled:
                 req.init_next_round_input(
                     self.tree_cache, cow_mamba=False, defer_external_lookup=True
                 )
@@ -4206,25 +4229,11 @@ class Scheduler(
         device_prefetch = getattr(linker, "load_mode", None) == "prefetch"
         waiting_queue_prefetch_states = None
         if self.enable_waiting_queue_dfs_prefetch:
-            rids = [req.rid for req in self.waiting_queue]
-            if getattr(linker, "prefetch_async_lookup", False) is True:
-                rooms = (
-                    {req.rid: req.bootstrap_room for req in self.waiting_queue}
-                    if DAS_PREFETCH_TRACE_ENABLED
-                    else {}
+            waiting_queue_prefetch_states = (
+                self.tree_cache.get_waiting_queue_prefetch_admission_states(
+                    [req.rid for req in self.waiting_queue]
                 )
-                waiting_queue_prefetch_states = (
-                    self.tree_cache.get_waiting_queue_prefetch_admission_states(
-                        rids,
-                        enqueue_prefetch=lambda job: self._enqueue_bg_prefetch_job(
-                            job, rooms.get(job.rid)
-                        ),
-                    )
-                )
-            else:
-                waiting_queue_prefetch_states = (
-                    self.tree_cache.get_waiting_queue_prefetch_admission_states(rids)
-                )
+            )
 
         if self.enable_priority_preemption or self.is_hybrid_swa:
             # Reset batch_is_full to try preemption with a prefill adder.
@@ -4356,7 +4365,9 @@ class Scheduler(
 
             if device_prefetch or self.enable_hicache_storage:
                 if device_prefetch:
-                    prefetch_done = linker.check_prefetch_progress(req.cache_request_handle)
+                    prefetch_done = linker.check_prefetch_progress(
+                        req.cache_request_handle
+                    )
                 else:
                     prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
                 if not prefetch_done:
@@ -4444,6 +4455,9 @@ class Scheduler(
             # rejected keep their publication hold for the next attempt.
             for req in can_run_list:
                 linker.adopt_prefetch(req)
+        elif self.enable_waiting_queue_dfs_prefetch and self._async_host_lookup_enabled:
+            for req in can_run_list:
+                linker.release_host_lookup_result(req.rid)
         self.waiting_queue = [x for x in self.waiting_queue if x not in can_run_set]
         if adder.preempt_list:
             for req in adder.preempt_list:

@@ -1339,7 +1339,9 @@ class Req(ReqDllmMixin):
 
     @property
     def cache_request_handle(self) -> CacheRequestHandle:
-        return CacheRequestHandle(self.rid, self.prefill_attempt_count)
+        # PD bootstrap can increment its optimistic-forward counter before
+        # admission. Only releasing and retracting KV starts a new cache attempt.
+        return CacheRequestHandle(self.rid, self.retraction_count)
 
     def init_next_round_input(
         self,

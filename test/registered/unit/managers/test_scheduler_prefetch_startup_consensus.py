@@ -13,7 +13,7 @@ import socket
 import time
 import types
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -64,6 +64,22 @@ class TestSingleRank(CustomTestCase):
     def test_canary_keeps_prefetch_but_not_ingress(self):
         s = _scheduler(canary="log")
         self.assertEqual(s._resolve_prefetch_startup_switches(None), (True, False))
+
+    def test_async_host_lookup_requires_all_ranks_to_opt_in(self):
+        s = _scheduler()
+        s.tree_cache.linker.prefetch_async_lookup = True
+        self.assertEqual(s._resolve_prefetch_startup_switches(None), (True, True))
+        self.assertTrue(s._async_host_lookup_enabled)
+
+        def reduce(flags, **kwargs):
+            flags[-1] = 0
+
+        with patch("torch.distributed.all_reduce", side_effect=reduce):
+            self.assertEqual(
+                s._resolve_prefetch_startup_switches(object()), (True, True)
+            )
+        self.assertFalse(s._async_host_lookup_enabled)
+        s.tree_cache.disable_waiting_queue_prefetch.assert_not_called()
 
     def test_not_configured_skips_the_capability_query(self):
         s = _scheduler(flag=False)

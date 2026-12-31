@@ -292,12 +292,14 @@ class PreparedHostPrefetch(NamedTuple):
     transfers: tuple[PoolTransfer, ...]
     cache_linker: UnifiedCacheLinker
     cancelled: threading.Event
+    bootstrap_room: int | None = None
 
 
 class _HostPrefetchLookup(NamedTuple):
     candidate: ExternalCacheHitMarker
     future: Future[list[int]] | None
     digest: int
+    bootstrap_room: int | None
 
 
 class _PendingOffload(NamedTuple):
@@ -325,6 +327,8 @@ class _DevicePrefetch:
 
 class UnifiedCacheLinkerWrapper:
     """Drives an external KV store on behalf of one :class:`UnifiedRadixCache`."""
+
+    load_mode = "layer_wise"
 
     def __init__(
         self,
@@ -413,7 +417,7 @@ class UnifiedCacheLinkerWrapper:
         if not self._waiting_queue_prefetch_enabled:
             return "not_tracked"
         if (
-            rid in self.pending_host_lookups
+            rid in getattr(self, "pending_host_lookups", ())
             or rid in self.pending_host_prefetch_submissions
         ):
             return "pending"
@@ -433,9 +437,11 @@ class UnifiedCacheLinkerWrapper:
         self.hit_markers.pop(rid, None)
         if not self._waiting_queue_prefetch_enabled:
             return
-        lookup = self.pending_host_lookups.pop(rid, None)
-        if lookup is not None and lookup.future is not None:
-            lookup.future.cancel()
+        lookups = getattr(self, "pending_host_lookups", None)
+        if lookups:
+            lookup = lookups.pop(rid, None)
+            if lookup is not None and lookup.future is not None:
+                lookup.future.cancel()
         tracked = self.host_prefetch_hits.pop(rid, None) is not None
         pending = self.pending_host_prefetch_submissions.pop(rid, None)
         if pending is not None:
@@ -449,6 +455,12 @@ class UnifiedCacheLinkerWrapper:
                 lookup.future.cancel()
         self.pending_host_lookups.clear()
         self.host_lookup_results.clear()
+
+    def release_host_lookup_result(self, rid: str) -> None:
+        """Drop the rematch snapshot once the request leaves the waiting queue."""
+        snapshots = getattr(self, "host_lookup_results", None)
+        if snapshots:
+            snapshots.pop(rid, None)
 
     def _same_host_lookup(
         self,
@@ -469,8 +481,9 @@ class UnifiedCacheLinkerWrapper:
         )
 
     def _submit_host_lookup(
-        self, rid: str, candidate: ExternalCacheHitMarker, transfers: list[PoolTransfer]
+        self, req: Req, candidate: ExternalCacheHitMarker, transfers: list[PoolTransfer]
     ) -> None:
+        rid = req.rid
         if (
             rid in self.pending_host_lookups
             or rid in self.pending_host_prefetch_submissions
@@ -496,16 +509,19 @@ class UnifiedCacheLinkerWrapper:
         digest = int.from_bytes(
             blake2b(repr(digest_data).encode(), digest_size=8).digest(), "big"
         ) >> 1
-        self.pending_host_lookups[rid] = _HostPrefetchLookup(candidate, future, digest)
+        self.pending_host_lookups[rid] = _HostPrefetchLookup(
+            candidate, future, digest, req.bootstrap_room
+        )
 
     def poll_host_prefetch_lookups(
-        self, rids: Sequence[str]
+        self, rids: Sequence[str], waiting_rids: set[str]
     ) -> list[PreparedHostPrefetch]:
-        lookups = [self.pending_host_lookups.get(rid) for rid in rids]
         # Agree on presence, readiness and the lookup plan before intersecting
         # prefix hits. The latter reduction can have a different size per plan.
-        states = torch.tensor(
-            [
+        rows = []
+        for rid in rids:
+            lookup = self.pending_host_lookups.get(rid)
+            lookup_state = (
                 (
                     1,
                     -1,
@@ -516,23 +532,32 @@ class UnifiedCacheLinkerWrapper:
                 )
                 if lookup is not None
                 else (0, 0, 0, 0, 0, 0)
-                for lookup in lookups
-            ],
-            dtype=torch.int64,
-        )
+            )
+            rows.append((*lookup_state, -int(rid in waiting_rids)))
+        states = torch.tensor(rows, dtype=torch.int64)
         self.cache._all_reduce_attn_groups(states, torch.distributed.ReduceOp.MIN)
         jobs = []
-        for rid, (present, neg_any_present, ready, accepted, digest, neg_digest) in zip(
-            rids, states.tolist()
-        ):
+        for rid, state in zip(rids, states.tolist()):
+            (
+                present,
+                neg_any_present,
+                ready,
+                accepted,
+                digest,
+                neg_digest,
+                neg_waiting,
+            ) = state
             if not neg_any_present:
+                continue
+            if not present and not neg_waiting:
+                # Give bootstrap/ingress on other ranks a chance to submit.
                 continue
             if not present or digest != -neg_digest:
                 self.cancel_waiting_queue_prefetch(rid)
                 continue
             if not ready:
                 continue
-            candidate, future, _ = self.pending_host_lookups.pop(rid)
+            candidate, future, _, bootstrap_room = self.pending_host_lookups.pop(rid)
             if not accepted:
                 # Fall back to the regular match if a rank could not submit.
                 continue
@@ -552,7 +577,7 @@ class UnifiedCacheLinkerWrapper:
                     tail_hashes=candidate.tail_hashes[:pages],
                     prefix_key=candidate.prefix_key[:end],
                 )
-                jobs.append(self._prepare_host_prefetch(rid, hit))
+                jobs.append(self._prepare_host_prefetch(rid, hit, bootstrap_room))
         return jobs
 
     def prepare_host_prefetch(self, req: Req) -> PreparedHostPrefetch:
@@ -560,7 +585,10 @@ class UnifiedCacheLinkerWrapper:
         return self._prepare_host_prefetch(req.rid, self.hit_markers.get(req.rid))
 
     def _prepare_host_prefetch(
-        self, rid: str, hit: ExternalCacheHitMarker | None
+        self,
+        rid: str,
+        hit: ExternalCacheHitMarker | None,
+        bootstrap_room: int | None = None,
     ) -> PreparedHostPrefetch:
         transfers = []
         locally_eligible = hit is not None
@@ -595,6 +623,7 @@ class UnifiedCacheLinkerWrapper:
             transfers=tuple(transfers),
             cache_linker=self.cache_linker,
             cancelled=threading.Event(),
+            bootstrap_room=bootstrap_room,
         )
         if hit is not None:
             self.pending_host_prefetch_submissions[rid] = (job, hit)
@@ -661,11 +690,13 @@ class UnifiedCacheLinkerWrapper:
 
     def has_pending_operations(self) -> bool:
         return bool(
-            self.device_prefetches
-            or self.prefetch_holds
-            or self.pending_host_lookups
-            or self.pending_loads
+            self.pending_loads
             or self.pending_offloads
+            or (
+                self.load_mode == "prefetch"
+                and (self.device_prefetches or self.prefetch_holds)
+            )
+            or getattr(self, "pending_host_lookups", None)
         )
 
     # ---- match: probe the remote store and report host_hit_length ----
@@ -773,13 +804,14 @@ class UnifiedCacheLinkerWrapper:
         if known_hit_len is None:
             if defer_external_lookup:
                 candidate = ExternalCacheHitMarker(
-                    list(tail_hashes),
-                    device_hit_len,
-                    key[: device_hit_len + len(tail_hashes) * page],
+                    prefix_key=key[: device_hit_len + len(tail_hashes) * page],
+                    tail_hashes=list(tail_hashes),
+                    device_hit_len=device_hit_len,
                 )
-                self._submit_host_lookup(req.rid, candidate, lookup_transfers)
+                self._submit_host_lookup(req, candidate, lookup_transfers)
                 return result
-            completed = self.host_lookup_results.pop(req.rid, None)
+            snapshots = getattr(self, "host_lookup_results", None)
+            completed = snapshots.pop(req.rid, None) if snapshots else None
             if completed is not None and self._same_host_lookup(
                 completed[0], key, device_hit_len, tail_hashes
             ):
@@ -1849,16 +1881,19 @@ class UnifiedCacheLinkerWrapper:
     # ---- lifecycle ----
 
     def reset(self) -> None:
-        self._discard_device_prefetches()
-        self._clear_host_lookups()
-        if self.pending_host_prefetch_submissions is not None:
+        if self.load_mode == "prefetch":
+            self._discard_device_prefetches()
+        if getattr(self, "prefetch_async_lookup", False):
+            self._clear_host_lookups()
+        if getattr(self, "pending_host_prefetch_submissions", None) is not None:
             for job, _hit in self.pending_host_prefetch_submissions.values():
                 job.cancelled.set()
             self.pending_host_prefetch_submissions.clear()
         self.cache_linker.reset()
-        self._release_device_prefetches()
+        if self.load_mode == "prefetch":
+            self._release_device_prefetches()
         self.hit_markers.clear()
-        if self.host_prefetch_hits is not None:
+        if getattr(self, "host_prefetch_hits", None) is not None:
             self.host_prefetch_hits.clear()
         self._release_pending_locks()
 
@@ -1878,11 +1913,11 @@ class UnifiedCacheLinkerWrapper:
         self.taken_loads.clear()
 
     def release_request(self, rid: str) -> None:
-        if getattr(self, "load_mode", None) == "prefetch":
+        if self.load_mode == "prefetch":
             for request in self.device_prefetches.keys() | self.prefetch_holds.keys():
                 if request.rid == rid:
                     self.release_device_prefetch(request)
-        self.host_lookup_results.pop(rid, None)
+        self.release_host_lookup_result(rid)
         # failed_chains is deliberately untouched: the chain outlives the
         # request's linker state, and cache_finished_req is what frees it.
         if self._waiting_queue_prefetch_enabled:
@@ -1898,8 +1933,11 @@ class UnifiedCacheLinkerWrapper:
             self.cache.dec_lock_ref(node_id, lock_params)
 
     def close(self) -> None:
-        self._discard_device_prefetches()
-        self._clear_host_lookups()
+        if self.load_mode == "prefetch":
+            self._discard_device_prefetches()
+        if getattr(self, "prefetch_async_lookup", False):
+            self._clear_host_lookups()
         self.cache_linker.close()
-        self._release_device_prefetches()
+        if self.load_mode == "prefetch":
+            self._release_device_prefetches()
         self._release_pending_locks()
